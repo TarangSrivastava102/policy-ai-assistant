@@ -1,8 +1,9 @@
-name: Birthday and anniversary emails
+name: HR Portal automatic emails
 
 on:
   schedule:
     - cron: "37 3 * * *" # 9:07 AM India time, every day
+    - cron: "37 14 * * *" # 8:07 PM India time, for the month-end report
   workflow_dispatch: {}
 
 permissions:
@@ -17,7 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install "gspread>=6.1,<7" google-auth
+      - run: pip install "gspread>=6.1,<7" google-auth openpyxl
       - run: python daily_emails.py
         env:
           GOOGLE_SERVICE_ACCOUNT: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}

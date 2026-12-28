@@ -268,18 +268,40 @@ def google_clients():
 # ------------------------------------------------------------
 # HR data (one Google Sheet, re-read at most once a minute)
 # ------------------------------------------------------------
+# The column list is part of the cache key, so an update that adds columns or
+# tabs reconnects and creates them instead of reusing the old connection.
+COLUMNS = json.dumps(hr.SCHEMA)
+
+
 @st.cache_resource(show_spinner="Connecting to Google Sheets...")
-def get_store():
+def open_store(columns):
     return hr.SheetStore(google_clients()[0])
 
 
+def get_store():
+    return open_store(COLUMNS)
+
+
 @st.cache_resource(ttl=60, show_spinner=False)
-def load_data():
+def read_data(columns):
     return hr.Data(get_store().read_all())
 
 
+def load_data():
+    return read_data(COLUMNS)
+
+
 def refresh():
-    load_data.clear()
+    read_data.clear()
+
+
+def log_activity(action, email="", name="", details=""):
+    """Add a line to the Activity Log tab. The change itself stands even if this fails."""
+    try:
+        get_store().append(hr.ACTIVITY, {"Time": hr.stamp(), "Done By": ME.name, "Action": action, "Employee Email": email,
+                                         "Employee Name": name, "Details": str(details)[:1000]})
+    except Exception as exc:
+        print(f"Activity log failed: {exc}")
 
 
 def get_mailer():
@@ -383,18 +405,44 @@ def current_employee(data):
 
 
 @st.cache_resource(show_spinner=False)
-def start_daily_wishes(day):
-    """Once a day, email birthdays and anniversaries in the background."""
+def start_scheduled_emails(slot):
+    """Send automatic emails that are due, in the background. Runs once in the morning and once in the evening."""
     store, mailer = get_store(), get_mailer()
 
     def job():
         try:
-            hr.send_daily_wishes(store, mailer)
+            hr.send_scheduled_emails(store, mailer)
         except Exception as exc:
-            print(f"Daily wishes failed: {exc}")
+            print(f"Automatic emails failed: {exc}")
 
     threading.Thread(target=job, daemon=True).start()
     return True
+
+
+def my_tasks(data):
+    """Open onboarding and exit tasks this person has to do. HR's own tasks are on the Onboarding and exit page."""
+    return [r for r in data.raw[hr.TASKS] if r["Status"] == PENDING and r["Owner"] != "HR" and data.task_owner(r) == ME.email]
+
+
+def finish_task(task):
+    done = get_store().update(hr.TASKS, {"Task ID": task["Task ID"], "Status": PENDING},
+                              {"Status": "Done", "Done By": ME.name, "Done At": hr.stamp()})
+    if done:
+        log_activity(f"{task['Process']} task done", task["Employee Email"], task["Employee Name"], task["Task"])
+        flash("Task marked as done.")
+    refresh()
+
+
+def task_list(tasks, where, today):
+    for r in tasks:
+        a, b = st.columns([5, 1.3], vertical_alignment="center")
+        due = hr.parse_date(r["Due"])
+        late = r["Status"] == PENDING and due and due < today
+        state = f'Done by {r["Done By"]}, {r["Done At"][:10]}' if r["Status"] != PENDING else f"Due {hr.fmt_date(due)}"
+        a.html(f'<div class="person"><div class="g"><div class="n">{escape(r["Task"])}</div><div class="d">{escape(r["Owner"])}. '
+               f'<span class="{"st t-bad" if late else ""}">{escape(state)}</span></div></div></div>')
+        if r["Status"] == PENDING:
+            b.button("Mark done", key=f"task_{where}_{r['Task ID']}", width="stretch", on_click=finish_task, args=(r,))
 
 
 # ============================================================
@@ -490,7 +538,7 @@ def week_strip(data, me, today):
     cells = ""
     for i in range(7):
         day = start + timedelta(days=i)
-        s = hr.day_status(me, day, data.daily.get((me.email, day)), data.leaves, data.holidays, today)
+        s = hr.day_status(me, day, data.daily.get((me.email, day)), data.leaves, data.holidays_for(me), today)
         label = s.label or ("" if day > today else "—")
         hours = ""
         if s.row.get("Check In"):
@@ -521,8 +569,6 @@ def home_page():
     today = now.date()
 
     birthdays, anniversaries = hr.celebrations(data.employees, today)
-    if (birthdays or anniversaries) and now.hour >= hr.WISHES_FROM_HOUR:
-        start_daily_wishes(today.isoformat())
     banner = ""
     for e in birthdays:
         text = "Happy birthday to you!" if e.email == me.email else f"It is <b>{escape(e.name)}</b>'s birthday today. Send your wishes!"
@@ -547,7 +593,7 @@ def home_page():
     left, right = st.columns([1, 2.7], gap="medium")
     with left:
         with card("me"):
-            label, tone = hr.live_status(me, row, data.leaves, data.holidays, today)
+            label, tone = hr.live_status(me, row, data.leaves, data.holidays_for(me), today)
             ident = f"{escape(me.emp_id)} - " if me.emp_id else ""
             st.html(f'<div class="me">{avatar(me.name, big=True)}<div class="nm">{ident}{escape(me.name)}</div>'
                     f'<div class="sub">{escape(me.designation)}</div><div class="st t-{tone}" style="margin-top:8px">{escape(label)}</div></div>')
@@ -555,10 +601,15 @@ def home_page():
             attendance_buttons(row, "home")
         manager = data.by_email.get(me.manager)
         if manager:
-            m_label, m_tone = hr.live_status(manager, data.daily.get((manager.email, today)), data.leaves, data.holidays, today)
+            m_label, m_tone = hr.live_status(manager, data.daily.get((manager.email, today)), data.leaves, data.holidays_for(manager), today)
             st.html(f'<div class="panel" style="padding:10px 16px">{person(manager, "Reporting manager", m_label, m_tone)}</div>')
     away = data.on_leave(today)
     with right:
+        tasks = my_tasks(data)
+        if tasks:
+            with card("mytasks"):
+                heading("Your tasks", "For " + ", ".join(sorted({"you" if r["Employee Email"] == me.email else r["Employee Name"] for r in tasks})))
+                task_list(tasks, "home", today)
         waiting = len(pending_items(data)) if can_approve(data) else 0
         mine = [lv for lv in data.leaves if lv.email == me.email and lv.status == PENDING]
         items = [("Leave balance (days)", hr.fmt_days(data.balance(me, today)))] if me.type != hr.CONSULTANT else \
@@ -574,7 +625,7 @@ def home_page():
         for e, lv in away:
             half = f" ({lv.session.lower()})" if lv.session != "Full day" else ""
             back = lv.end + timedelta(days=1)
-            while not hr.is_working_day(back, data.holidays):
+            while not hr.is_working_day(back, data.holidays_for(e)):
                 back += timedelta(days=1)
             line = escape(e.department or e.designation or e.email)
             people += person(e, line, "Half day" + half if half else f"Back {back:%a, %d %b}", "info")
@@ -591,7 +642,7 @@ def home_page():
         if posts:
             st.page_link(PAGES["announcements"], label="All announcements", icon=":material/campaign:")
     with b:
-        coming = sorted((d, n) for d, n in data.holidays.items() if d >= today)[:4]
+        coming = sorted((d, n) for d, n in data.holidays_for(me).items() if d >= today)[:4]
         st.html('<div class="panel"><div class="hd">Upcoming holidays</div>' + ("".join(
             f'<div class="person"><div class="g"><div class="n">{escape(n)}</div><div class="d">{hr.fmt_date(d, True)}</div></div></div>'
             for d, n in coming) or '<div class="empty">No holidays listed. HR can add them in Settings.</div>') + "</div>")
@@ -629,11 +680,6 @@ def upload_leave_document(uploaded):
     return created.get("webViewLink") or f"https://drive.google.com/file/d/{created['id']}/view"
 
 
-def approval_recipients(data, me):
-    """Reporting manager, with HR copied."""
-    return [data.approver_for(me), HR_EMAIL]
-
-
 @st.dialog("Apply for leave", width="large")
 def apply_leave():
     data = need_data()
@@ -654,7 +700,7 @@ def apply_leave():
         reason = st.text_area("Reason for leave", max_chars=1000)
         document = st.file_uploader("Supporting document (optional)", type=["pdf", "jpg", "jpeg", "png"])
 
-    days = hr.count_leave_days(start, end, session, data.holidays)
+    days = hr.count_leave_days(start, end, session, data.holidays_for(me))
     notes, auto_lop = hr.check_notice(applied_as, start, days, now)
     paid, lop = (0.0, days) if auto_lop else data.split(me, kind, start, days)
     with right:
@@ -695,12 +741,13 @@ def apply_leave():
                     st.error(f"The request could not be saved. Please try again. Details: {exc}")
                     return
                 refresh()
-                notify(approval_recipients(data, me), f"Leave request: {me.name}, {hr.fmt_range(start, end)}",
+                log_activity("Leave requested", me.email, me.name, f"{hr.fmt_range(start, end)}, {hr.days_text(days)}")
+                notify([approver], f"Leave request: {me.name}, {hr.fmt_range(start, end)}",
                        [("Employee", me.name), ("Leave type", f"{kind} ({applied_as})"), ("Dates", hr.fmt_range(start, end)),
                         ("Number of days", hr.days_text(days) + (f" ({session.lower()})" if session != "Full day" else "")),
                         ("Paid / LOP", f"{hr.fmt_days(paid)} / {hr.fmt_days(lop)}"), ("Reason", reason.strip()),
                         ("Policy check", " ".join(notes))],
-                       "Leave request", f"{me.name} has applied for leave. Please review it in the portal.",
+                       "Leave request", f"Your reportee {me.name} has requested leave. Please approve or reject it in the portal.",
                        reply_to=me.email, attachments=files)
                 flash("Leave request submitted. It is not approved until your manager confirms it.")
             st.rerun()
@@ -714,7 +761,7 @@ def apply_comp_off():
     day = st.date_input("Day you will work", value=today, format="DD-MM-YYYY", min_value=today - timedelta(days=30))
     reason = st.text_area("Reason", max_chars=500)
     if st.button("Submit request", type="primary", width="stretch"):
-        if hr.is_working_day(day, data.holidays):
+        if hr.is_working_day(day, data.holidays_for(me)):
             st.error("That is a normal working day. Choose a weekend or a public holiday.")
         elif not reason.strip():
             st.error("Please enter a reason.")
@@ -726,9 +773,10 @@ def apply_comp_off():
                 "Request ID": hr.new_id("CO"), "Employee Email": me.email, "Employee Name": me.name, "Work Date": day,
                 "Reason": reason.strip(), "Status": PENDING, "Approver Email": data.approver_for(me), "Submitted At": hr.stamp()})
             refresh()
-            notify(approval_recipients(data, me), f"Compensatory work request: {me.name}, {hr.fmt_date(day)}",
+            log_activity("Compensatory work requested", me.email, me.name, hr.fmt_date(day))
+            notify([data.approver_for(me)], f"Compensatory work request: {me.name}, {hr.fmt_date(day)}",
                    [("Employee", me.name), ("Work date", hr.fmt_date(day, True)), ("Reason", reason.strip())],
-                   "Compensatory request", f"{me.name} has asked to work on a non-working day.", reply_to=me.email)
+                   "Compensatory request", f"Your reportee {me.name} has asked to work on a non-working day.", reply_to=me.email)
             flash("Compensatory request submitted.")
             st.rerun()
 
@@ -743,6 +791,7 @@ def cancel_leave(lv):
                                   {"Status": CANCELLED, "Decision By": ME.email, "Decided At": hr.stamp()})
         refresh()
         if done:
+            log_activity("Leave cancelled", lv.email, lv.name, hr.fmt_range(lv.start, lv.end))
             data = need_data()
             people = [lv.approver] + (data.notify if lv.status == APPROVED else [])
             if lv.email != ME.email:
@@ -825,7 +874,7 @@ def time_off_page():
                     or '<div class="empty">Nobody has approved leave in the next 30 days.</div>')
     with holidays:
         with card("holidays"):
-            listed = sorted(data.holidays.items())
+            listed = sorted(data.holidays_for(me).items())
             st.dataframe(pd.DataFrame([{"Holiday": n, "Date": hr.fmt_date(d, True), "Status": "Past" if d < today else "Upcoming"}
                                        for d, n in listed]), hide_index=True, width="stretch")
 
@@ -837,7 +886,7 @@ def attendance_table(data, emp, days, today):
     lo, hi = 8 * 60, 21 * 60
     rows = ""
     for day in days:
-        s = hr.day_status(emp, day, data.daily.get((emp.email, day)), data.leaves, data.holidays, today)
+        s = hr.day_status(emp, day, data.daily.get((emp.email, day)), data.leaves, data.holidays_for(emp), today)
         a, b = hr.parse_time(s.row.get("Check In")), hr.parse_time(s.row.get("Check Out"))
         now = hr.now_ist() if day == today else None
         bar = ""
@@ -883,10 +932,11 @@ def request_correction():
                 "Requested Check Out": end.strftime("%H:%M:%S"), "Reason": reason.strip(), "Status": PENDING,
                 "Approver Email": data.approver_for(me), "Submitted At": hr.stamp()})
             refresh()
+            log_activity("Attendance correction requested", me.email, me.name, hr.fmt_date(day))
             notify([data.approver_for(me)], f"Attendance correction: {me.name}, {hr.fmt_date(day)}",
                    [("Employee", me.name), ("Date", hr.fmt_date(day, True)), ("Check-in", hr.fmt_time(start)),
                     ("Check-out", hr.fmt_time(end)), ("Reason", reason.strip())],
-                   "Attendance correction", f"{me.name} has asked for an attendance correction.", reply_to=me.email)
+                   "Attendance correction", f"Your reportee {me.name} has asked for an attendance correction.", reply_to=me.email)
             flash("Correction request submitted.")
             st.rerun()
 
@@ -905,7 +955,7 @@ def attendance_page():
     row = data.daily.get((me.email, today), {})
     with card("punch"):
         c1, c2, c3 = st.columns([1.3, 1.2, 1.4], vertical_alignment="center")
-        label, tone = hr.live_status(me, row, data.leaves, data.holidays, today)
+        label, tone = hr.live_status(me, row, data.leaves, data.holidays_for(me), today)
         c1.html(f'<div class="hd">Today, {hr.fmt_date(today)}</div><div class="st t-{tone}">{escape(label)}'
                 + (f' since {hr.fmt_time(hr.parse_time(row["Check In"]))}' if label == "In" else "") + "</div>")
         with c2:
@@ -929,10 +979,11 @@ def attendance_page():
     with month:
         months = [hr.add_months(today.replace(day=1), -i) for i in range(12)]
         chosen = st.selectbox("Month", months, format_func=lambda d: f"{d:%B %Y}", key="my_month")
-        r = hr.monthly_report([me], data.daily, data.leaves, data.holidays, chosen.year, chosen.month, today, data.tracked_from)[0]
-        tiles([("Days present", hr.fmt_days(r["Present"])), ("Paid leave", hr.fmt_days(r["Paid Leave"])),
-               ("LOP and absent", hr.fmt_days(r["Total LOP"])), ("Late check-ins", r["Late In"]),
-               ("Missed check-outs", r["Missed Check-out"]), ("Hours worked", f'{r["Hours Worked"]:g}')])
+        r = (data.report([me], chosen.year, chosen.month, today) or [None])[0]
+        if r:
+            tiles([("Days present", hr.fmt_days(r["Present"])), ("Paid leave", hr.fmt_days(r["Paid Leave"])),
+                   ("LOP and absent", hr.fmt_days(r["Total LOP"])), ("Late check-ins", r["Late In"]),
+                   ("Missed check-outs", r["Missed Check-out"]), ("Hours worked", f'{r["Hours Worked"]:g}')])
         last = calendar.monthrange(chosen.year, chosen.month)[1]
         with card("monthtable"):
             attendance_table(data, me, [d for d in (chosen + timedelta(days=i) for i in range(last)) if d <= today][::-1], today)
@@ -989,6 +1040,8 @@ def decide_leave(lv, approve, as_lop=False, waive=False):
         rows += [("Paid days", hr.fmt_days(lv.paid)), ("LOP days", hr.fmt_days(lv.lop))]
     rows += [("Approved by" if approve else "Rejected by", ME.name), ("Note", note.strip())]
     when = hr.fmt_range(lv.start, lv.end)
+    log_activity(f"Leave {'approved' if approve else 'rejected'}", lv.email, lv.name,
+                 when + (f", {hr.fmt_days(lv.paid)} paid, {hr.fmt_days(lv.lop)} LOP" if approve else ""))
     if approve:
         ok = notify([lv.email], f"Your leave is approved: {when}", rows, "Leave approved",
                     f"Hi {lv.name}, your leave has been approved.", accent="#13804a")
@@ -1029,6 +1082,7 @@ def finish_decision(done, approve, r, what, when):
         flash("This request was already decided.", ":material/info:")
         return
     word = "approved" if approve else "rejected"
+    log_activity(f"{what} {word}", hr.norm_email(r["Employee Email"]), r["Employee Name"], when)
     notify([hr.norm_email(r["Employee Email"])], f"{what} {word}: {when}",
            [("Date", when), ("Reason given", r["Reason"]), ("Decided by", ME.name)], what,
            f'Hi {r["Employee Name"]}, your request was {word}.', accent="#13804a" if approve else "#c4314b")
@@ -1120,7 +1174,7 @@ def team_page():
     data = need_data()
     today = hr.now_ist().date()
     page_header("Team", "Who is in, on a break or on leave right now.")
-    status = {e.email: hr.live_status(e, data.daily.get((e.email, today)), data.leaves, data.holidays, today) for e in data.active}
+    status = {e.email: hr.live_status(e, data.daily.get((e.email, today)), data.leaves, data.holidays_for(e), today) for e in data.active}
     counts = lambda *names: sum(s[0] in names for s in status.values())
     tiles([("People", len(data.active)), ("In", counts("In")), ("On a break", counts("Break")),
            ("On leave", counts("Leave", "Half-day leave")), ("Yet to check in", counts("Yet to check in"))])
@@ -1195,50 +1249,241 @@ def publish_announcement(title, category, message, subject, text, html):
                 result = f"Not sent: {exc}"
                 flash(f"Published on the portal, but the email was not sent: {exc}", ":material/warning:")
         store.update(hr.ANNOUNCEMENTS, {"Announcement ID": ann_id}, {"Emailed To": result})
+        log_activity("Announcement published", details=title)
         refresh()
         st.session_state.ann_version += 1
         st.rerun()
 
 
 # ============================================================
-# HR: EMPLOYEES
+# EMPLOYEE RECORDS
 # ============================================================
-def save_employees(rows, message):
+DATE_COLUMNS = ["Date of Joining", "Date of Birth", "Confirmation Date", "Opening Balance Date", "Variable Due From",
+                "Last Working Day"]
+BIRTH_HELP = f"The year {hr.UNKNOWN_YEAR} means only the day and month are known."
+
+
+def shown(column, value):
+    """A stored value the way people read it."""
+    if column == "Date of Birth":
+        return hr.fmt_birthday(hr.parse_date(value))
+    if column in DATE_COLUMNS:
+        return hr.fmt_date(hr.parse_date(value)) if value else "—"
+    if column == "Manager Email":
+        found = need_data().by_email.get(hr.norm_email(value))
+        return found.name if found else value or "—"
+    return str(value) if value not in (None, "") else "—"
+
+
+def record_changes(old, new):
+    """[(column, old value, new value)] for the columns that really changed."""
+    found = []
+    for column, value in new.items():
+        before, after = str(old.get(column, "")).strip(), str(hr._plain(value)).strip()
+        if column in DATE_COLUMNS:
+            same = hr.parse_date(before) == hr.parse_date(after)
+        elif hr.to_float(before, None) is not None and hr.to_float(after, None) is not None:
+            same = hr.to_float(before) == hr.to_float(after)
+        else:
+            same = before == after
+        if not same:
+            found.append((column, before, after))
+    return found
+
+
+def directory_row(data, email):
+    return next((r for r in data.raw[hr.DIRECTORY] if hr.norm_email(r["Employee Email"]) == email), {})
+
+
+def save_employees(rows, message, action="Details updated", tell=False):
+    """Save directory rows, log what changed, and optionally email each person."""
+    data = need_data()
+    old = {r["Employee Email"]: directory_row(data, r["Employee Email"]) for r in rows}
     get_store().upsert(hr.DIRECTORY, "Employee Email", rows)
     refresh()
+    log, emails = [], []
+    for r in rows:
+        email, before = r["Employee Email"], old[r["Employee Email"]]
+        name = r.get("Employee Name") or before.get("Employee Name") or email
+        changes = record_changes(before, r)
+        if not changes:
+            continue
+        added = not before
+        text = "Added to the directory" if added else "; ".join(f"{c}: {shown(c, a)} to {shown(c, b)}" for c, a, b in changes)
+        log.append({"Time": hr.stamp(), "Done By": ME.name, "Action": "Employee added" if added else action,
+                    "Employee Email": email, "Employee Name": name, "Details": text[:1000]})
+        public = [(c, shown(c, b)) for c, a, b in changes if c not in hr.PRIVATE_COLUMNS and c not in ("Active", "Last Working Day")]
+        if tell and public and not added:
+            emails.append((email, name, public))
+    try:
+        get_store().append_many(hr.ACTIVITY, log)
+    except Exception as exc:
+        print(f"Activity log failed: {exc}")
+    for email, name, public in emails:
+        notify([email], "Your employee details were updated", public, "Employee details",
+               f"Hi {name}, HR has updated these details in your employee record. If anything is wrong, reply to this email.",
+               reply_to=ME.email)
     flash(message)
+    return len(log)
+
+
+# ============================================================
+# MY PROFILE
+# ============================================================
+def details_html(rows):
+    return '<div class="kv">' + "".join(f"<div><span>{escape(l)}</span><b>{escape(str(v or '—'))}</b></div>" for l, v in rows) + "</div>"
+
+
+def job_details(data, e, private=False):
+    manager = data.by_email.get(e.manager)
+    today = hr.now_ist().date()
+    rows = [("Employee ID", e.emp_id), ("Work email", e.email), ("Department", e.department), ("Designation", e.designation),
+            ("Employment type", e.type + (" (on probation)" if e.on_probation(today) else "")), ("Reporting manager", manager.name if manager else e.manager),
+            ("Date of joining", hr.fmt_date(e.joined)), ("Work hours", f"{hr.fmt_time(e.shift[0])} to {hr.fmt_time(e.shift[1])}")]
+    if e.type == hr.FULL_TIME and e.joined:
+        rows.append(("Confirmation date", hr.fmt_date(e.confirmation)))
+    if e.last_day:
+        rows.append(("Last working day", hr.fmt_date(e.last_day)))
+    if private:
+        amount = f"₹{e.variable_amount:,.0f}" if e.variable_amount is not None else "Amount not set"
+        rows.append(("Variable pay", f"{e.variable}, {amount}" if e.variable else hr.NO_VARIABLE))
+    return rows
+
+
+def personal_details(row):
+    return [(c, shown(c, row.get(c, ""))) for c in hr.SELF_SERVICE]
+
+
+def profile_page():
+    data = need_data()
+    me = current_employee(data)
+    page_header("My profile", "Keep your contact details up to date. HR is told about every change.")
+    row = directory_row(data, me.email)
+    if not row:
+        st.info("You are not in the employee directory yet. Please ask HR to add you.")
+        return
+    a, b = st.columns([1.5, 1], gap="medium")
+    with a, card("personal"):
+        heading("Personal details", "You can change these yourself.")
+        with st.form("profile_form", border=False):
+            x, y = st.columns(2)
+            known = me.born if me.born and me.born.year != hr.UNKNOWN_YEAR else None
+            new = {"Phone": x.text_input("Phone", row["Phone"], max_chars=20),
+                   "Personal Email": y.text_input("Personal email", row["Personal Email"], max_chars=120)}
+            new["Date of Birth"] = x.date_input("Date of birth", known, format="DD-MM-YYYY", min_value=date(1940, 1, 1),
+                                                max_value=hr.now_ist().date())
+            groups = ["", "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
+            new["Blood Group"] = y.selectbox("Blood group", groups, index=groups.index(row["Blood Group"]) if row["Blood Group"] in groups else 0,
+                                             format_func=lambda g: g or "Not given")
+            new["Emergency Contact"] = x.text_input("Emergency contact name", row["Emergency Contact"], max_chars=80)
+            new["Emergency Phone"] = y.text_input("Emergency contact phone", row["Emergency Phone"], max_chars=20)
+            new["Address"] = st.text_area("Current address", row["Address"], max_chars=400)
+            if me.born and not known:
+                st.caption(f"HR has your birthday as {hr.fmt_birthday(me.born)}, without the year. Choose the full date to complete it.")
+            if st.form_submit_button("Save my details", type="primary", width="stretch"):
+                new = {k: v.strip() if isinstance(v, str) else v for k, v in new.items()}
+                if new["Date of Birth"] is None:
+                    del new["Date of Birth"]
+                elif hr.clean_birth_date(new["Date of Birth"]).year == hr.UNKNOWN_YEAR:
+                    st.error("Please check the year in your date of birth.")
+                    st.stop()
+                changes = record_changes(row, new)
+                if new["Personal Email"] and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", new["Personal Email"]):
+                    st.error("Please check your personal email address.")
+                elif not changes:
+                    st.info("There are no changes to save.")
+                else:
+                    save_employees([{"Employee Email": me.email, **{c: new[c] for c, _, _ in changes}}],
+                                   "Your details are saved.", action="Updated own profile")
+                    notify([HR_EMAIL], f"{me.name} updated their profile", [(c, f"{shown(c, old)} → {shown(c, now)}") for c, old, now in changes],
+                           "Profile update", f"{me.name} changed these details in the portal. Nothing is needed from you.", reply_to=me.email)
+                    st.rerun()
+    with b:
+        with card("job"):
+            heading("Job details", "Only HR can change these.")
+            st.html(details_html(job_details(data, me)))
+        with card("askhr"):
+            heading("Something wrong?")
+            version = st.session_state.setdefault("ask_version", 0)
+            text = st.text_area("Tell HR what to correct", key=f"ask_{version}", max_chars=500, placeholder="For example, my designation is out of date.")
+            if st.button("Send to HR", width="stretch"):
+                if not text.strip():
+                    st.error("Please write what needs to be corrected.")
+                elif notify([HR_EMAIL], f"Profile correction request: {me.name}", [("Employee", me.name), ("Request", text.strip())],
+                            "Profile correction", f"{me.name} has asked HR to correct their job details.", reply_to=me.email):
+                    log_activity("Profile correction requested", me.email, me.name, text.strip())
+                    flash("Sent to HR.")
+                    st.session_state.ask_version += 1
+                    st.rerun()
+                else:
+                    show_flash()
+
+
+# ============================================================
+# HR AND MANAGEMENT: EMPLOYEES
+# ============================================================
+def staff_only(hr_only=False):
+    if not (IS_HR or (IS_VIEWER and not hr_only)):
+        st.stop()
 
 
 @st.dialog("Employee details", width="large")
 def edit_employee(email=None):
+    staff_only(hr_only=True)
     data = need_data()
     emp = data.by_email.get(email) or hr.Employee("", "")
+    row = directory_row(data, email) if email else {}
     today = hr.now_ist().date()
+    dates = {"format": "DD-MM-YYYY", "min_value": date(1900, 1, 1), "max_value": today + timedelta(days=730)}
     with st.form("employee_form", border=False):
-        a, b, c = st.columns(3)
-        name = a.text_input("Full name *", emp.name)
-        address = b.text_input("Work email *", emp.email, disabled=bool(email))
-        emp_id = c.text_input("Employee ID", emp.emp_id)
-        teams = hr.DEPARTMENTS + sorted({e.department for e in data.employees if e.department} - set(hr.DEPARTMENTS))
-        team = a.selectbox("Department", teams, index=teams.index(emp.department) if emp.department in teams else None)
-        role = b.text_input("Designation", emp.designation)
-        kind = c.selectbox("Employment type *", hr.EMPLOYMENT_TYPES,
-                           index=hr.EMPLOYMENT_TYPES.index(emp.type) if emp.type else None)
-        dates = {"format": "DD-MM-YYYY", "min_value": date(1940, 1, 1), "max_value": today + timedelta(days=730)}
-        joined = a.date_input("Date of joining *", emp.joined, **dates)
-        born = b.date_input("Date of birth", emp.born, **dates)
-        phone = c.text_input("Phone", emp.phone)
-        managers = [""] + [e.email for e in data.active if e.email != email]
-        manager = a.selectbox("Reporting manager", managers, index=managers.index(emp.manager) if emp.manager in managers else 0,
-                              format_func=lambda m: data.by_email[m].name if m else "None (requests go to HR)")
-        confirmed = b.date_input("Confirmation date", emp.confirmed_on, **dates,
-                                 help="Leave empty to use 3 months after joining. Set a later date if probation is extended.")
-        active = c.selectbox("Status", ["Active", "Left the company"], index=0 if emp.active else 1)
-        opening = a.number_input("Opening leave balance", value=emp.opening, step=0.5, min_value=0.0, max_value=100.0,
-                                 help="Balance to start from, for example the current balance in Zoho People.")
-        opening_date = b.date_input("Balance as of the start of", emp.opening_date, **dates,
-                                    help="Credits and leave from this date onwards are counted by the portal.")
-        saved = st.form_submit_button("Save", type="primary", width="stretch")
+        job, pay, personal = st.tabs(["Job", "Leave and variable pay", "Personal"])
+        with job:
+            a, b, c = st.columns(3)
+            name = a.text_input("Full name *", emp.name)
+            address = b.text_input("Work email *", emp.email, disabled=bool(email))
+            emp_id = c.text_input("Employee ID", emp.emp_id)
+            teams = hr.DEPARTMENTS + sorted({e.department for e in data.employees if e.department} - set(hr.DEPARTMENTS))
+            team = a.selectbox("Department", teams, index=teams.index(emp.department) if emp.department in teams else None)
+            role = b.text_input("Designation", emp.designation)
+            kind = c.selectbox("Employment type *", hr.EMPLOYMENT_TYPES,
+                               index=hr.EMPLOYMENT_TYPES.index(emp.type) if emp.type else None)
+            joined = a.date_input("Date of joining *", emp.joined, **dates)
+            managers = [""] + [e.email for e in data.active if e.email != email]
+            if emp.manager and emp.manager not in managers:
+                managers.append(emp.manager)
+            manager = b.selectbox("Reporting manager", managers, index=managers.index(emp.manager) if emp.manager in managers else 0,
+                                  format_func=lambda m: (data.by_email[m].name if m in data.by_email else m) if m else "None (requests go to HR)")
+            confirmed = c.date_input("Confirmation date", emp.confirmed_on, **dates,
+                                     help="Leave empty to use 3 months after joining. Set a later date if probation is extended.")
+            listed = str(row.get("Active", "Yes")).strip().lower() not in ("no", "false", "inactive", "0")
+            active = a.selectbox("Status", ["Active", "Left the company"], index=0 if listed else 1)
+        with pay:
+            a, b = st.columns(2)
+            opening = a.number_input("Opening leave balance", value=emp.opening, step=0.5, min_value=0.0, max_value=100.0,
+                                     help="Balance to start from, for example the current balance in Zoho People.")
+            opening_date = b.date_input("Balance as of the start of", emp.opening_date, **dates,
+                                        help="Credits and leave from this date onwards are counted by the portal.")
+            cycles = [hr.NO_VARIABLE] + list(hr.VARIABLE_CYCLES)
+            cycle = a.selectbox("Variable pay", cycles, index=cycles.index(emp.variable) if emp.variable else 0)
+            amount = b.number_input("Variable amount each time (₹)", value=emp.variable_amount, step=500.0, min_value=0.0,
+                                    help="Only HR and management can see this. It is never emailed to the employee.")
+            variable_from = a.date_input("Count variable pay from", emp.variable_from, **dates,
+                                         help="Leave empty to count from the joining date. A half-yearly amount is due 6 months after this date, then every 6 months.")
+        with personal:
+            a, b, c = st.columns(3)
+            born = a.date_input("Date of birth", emp.born, **dates, help=BIRTH_HELP)
+            values = {}
+            for box, column, label in ((b, "Phone", "Phone"), (c, "Personal Email", "Personal email"), (a, "Blood Group", "Blood group"),
+                                       (b, "Emergency Contact", "Emergency contact name"), (c, "Emergency Phone", "Emergency contact phone")):
+                values[column] = box.text_input(label, row.get(column, "")).strip()
+            values["Address"] = st.text_area("Address", row.get("Address", "")).strip()
+        if email:
+            tell = st.checkbox("Email the employee what changed (variable pay is never included)", value=True)
+            onboard = False
+        else:
+            tell = False
+            onboard = st.checkbox("Start onboarding: create the checklist, welcome the employee and inform the manager by email", value=True)
+        saved = st.form_submit_button("Save" if email else "Add employee", type="primary", width="stretch")
     if saved:
         address = hr.norm_email(email or address)
         if not name.strip() or not kind or not joined:
@@ -1253,26 +1498,200 @@ def edit_employee(email=None):
             if emp.type and kind != emp.type and not emp.missing and (opening, opening_date) == (emp.opening, emp.opening_date):
                 # Keep what was earned so far; the new monthly rate applies from tomorrow.
                 opening, opening_date = data.balance(emp, today), today + timedelta(days=1)
-            save_employees([{
-                "Employee Email": address, "Employee Name": name.strip(), "Manager Email": manager,
-                "Active": "Yes" if active == "Active" else "No", "Employee ID": emp_id.strip(), "Department": team or "",
-                "Designation": role.strip(), "Employment Type": kind, "Date of Joining": joined, "Date of Birth": born,
-                "Phone": phone.strip(), "Confirmation Date": confirmed,
-                "Opening Leave Balance": opening, "Opening Balance Date": opening_date}], f"{name.strip()} saved.")
+            new = {"Employee Email": address, "Employee Name": name.strip(), "Manager Email": manager,
+                   "Active": "Yes" if active == "Active" else "No", "Employee ID": emp_id.strip(), "Department": team or "",
+                   "Designation": role.strip(), "Employment Type": kind, "Date of Joining": joined, "Date of Birth": born,
+                   "Confirmation Date": confirmed, "Opening Leave Balance": opening, "Opening Balance Date": opening_date,
+                   "Variable Cycle": cycle, "Variable Amount": amount, "Variable Due From": variable_from, **values}
+            if active == "Active" and emp.last_day and emp.last_day < today:
+                new["Last Working Day"] = ""  # someone who came back
+            if email and not row.get("Variable Cycle") and cycle == hr.NO_VARIABLE:
+                del new["Variable Cycle"]
+            save_employees([new], f"{name.strip()} saved.", tell=tell)
+            if onboard:
+                start_process("Onboarding", need_data().by_email[address], joined)
             st.rerun()
 
 
+def start_process(process, emp, base, tell_employee=True):
+    """Create an onboarding or exit checklist and email the people who have tasks."""
+    get_store().append_many(hr.TASKS, hr.checklist_rows(process, emp, base))
+    refresh()
+    log_activity(f"{process} started", emp.email, emp.name, hr.fmt_date(base))
+    data = need_data()
+    manager = data.approver_for(emp)
+    lines = lambda owner: ". ".join(t for t, o, _ in hr.CHECKLISTS[process] if o == owner)
+    manager_name = data.by_email[manager].name if manager in data.by_email else manager
+    facts = [("Employee", emp.name), ("Designation", emp.designation), ("Department", emp.department), ("Reporting manager", manager_name)]
+    others = [p for p in [manager, *data.notify] if p != emp.email]
+    if process == "Onboarding":
+        personal = directory_row(data, emp.email).get("Personal Email", "")
+        notify([emp.email, personal], f"Welcome to Germane Media, {emp.name}!",
+               [("Joining date", hr.fmt_date(base, True)), ("Work hours", f"{hr.fmt_time(emp.shift[0])} to {hr.fmt_time(emp.shift[1])}"),
+                ("Reporting manager", manager_name), ("Your work email", emp.email), ("Your first tasks", lines("Employee"))],
+               "Welcome", f"Hi {emp.name}, we are happy to have you with us. Sign in to the HR Portal with your work Google account "
+               "to check in, apply for leave, read the policies and complete your profile.", accent="#13804a", reply_to=HR_EMAIL)
+        notify(others, f"New joiner: {emp.name}, {hr.fmt_date(base)}", facts + [("Joining date", hr.fmt_date(base, True)), ("Manager tasks", lines("Manager"))],
+               "New joiner", f"{emp.name} is joining Germane Media. Tasks for the manager are on the portal home page.")
+    else:
+        if tell_employee:
+            notify([emp.email], f"Your last working day is {hr.fmt_date(base)}", [("Last working day", hr.fmt_date(base, True)),
+                   ("Your tasks", lines("Employee")), ("Final settlement", f"Processed after your last working day, by {hr.fmt_date(base + timedelta(days=30))}")],
+                   "Exit process", f"Hi {emp.name}, please hand over your work and company assets to {manager_name} before your last working day.", reply_to=HR_EMAIL)
+        notify(others, f"{emp.name}'s last working day is {hr.fmt_date(base)}", facts + [("Last working day", hr.fmt_date(base, True)), ("Manager tasks", lines("Manager"))],
+               "Exit process", f"The exit process for {emp.name} has started. Tasks for the manager are on the portal home page.")
+
+
+@st.dialog("Start the exit process")
+def start_exit(email):
+    staff_only(hr_only=True)
+    data = need_data()
+    emp, today = data.by_email[email], hr.now_ist().date()
+    day = st.date_input("Last working day", emp.last_day or today + timedelta(days=30), format="DD-MM-YYYY")
+    tell = st.checkbox(f"Email {emp.name} about the last working day and handover", value=True)
+    st.caption("Portal access ends after this day. Their manager and the people who get leave notifications are informed by email.")
+    if st.button("Start exit", type="primary", width="stretch"):
+        save_employees([{"Employee Email": email, "Last Working Day": day}], f"Exit started for {emp.name}.", action="Last working day set")
+        if not any(r["Process"] == "Exit" and hr.norm_email(r["Employee Email"]) == email and r["Status"] == PENDING for r in data.raw[hr.TASKS]):
+            start_process("Exit", emp, day, tell)
+        st.rerun()
+
+
+@st.dialog("Add leave for this employee")
+def add_leave(email):
+    staff_only(hr_only=True)
+    data = need_data()
+    emp, today = data.by_email[email], hr.now_ist().date()
+    st.caption("Use this when someone could not apply themselves. It is saved as approved.")
+    kind = st.selectbox("Leave type", [CASUAL, COMP_OFF], index=1 if emp.type == hr.CONSULTANT else 0)
+    a, b = st.columns(2)
+    start = a.date_input("From", today, format="DD-MM-YYYY")
+    end = b.date_input("To", start, format="DD-MM-YYYY", min_value=start, key=f"hr_to_{start}")
+    session = "Full day"
+    if start == end:
+        session = st.segmented_control("Session", ["Full day", "First half", "Second half"], default="Full day") or "Full day"
+    lop_only = st.checkbox("Leave without pay (LOP)")
+    reason = st.text_input("Reason", max_chars=500)
+    days = hr.count_leave_days(start, end, session, data.holidays_for(emp))
+    paid, lop = (0.0, days) if lop_only else data.split(emp, kind, start, days)
+    st.write(f"{hr.days_text(days)}: {hr.fmt_days(paid)} paid, {hr.fmt_days(lop)} LOP.")
+    if st.button("Save leave", type="primary", width="stretch"):
+        if days <= 0:
+            st.error("The dates you chose are all weekends or holidays.")
+        elif hr.overlapping(data.leaves, email, start, end):
+            st.error("There is already a leave request for these dates.")
+        elif emp.missing:
+            st.error(f"Add the {' and '.join(emp.missing)} first.")
+        else:
+            entry = {"Request ID": hr.new_id("LV"), "Employee Email": email, "Employee Name": emp.name, "Leave Type": kind,
+                     "Applied As": hr.PLANNED, "From": start, "To": end, "Session": session, "Days": days,
+                     "Reason": reason.strip() or "Added by HR", "Status": APPROVED, "Approver Email": ME.email,
+                     "Submitted At": hr.stamp(), "Decision By": ME.email, "Decided At": hr.stamp(),
+                     "Policy Notes": "Added by HR.", "Paid Days": paid, "LOP Days": lop}
+            get_store().append(hr.LEAVES, entry)
+            refresh()
+            when = hr.fmt_range(start, end)
+            log_activity("Leave added by HR", email, emp.name, f"{when}, {hr.fmt_days(paid)} paid, {hr.fmt_days(lop)} LOP")
+            rows = hr.leave_details(hr.leave_from_row({k: str(hr._plain(v)) for k, v in entry.items()}), emp) + \
+                [("Paid days", hr.fmt_days(paid)), ("LOP days", hr.fmt_days(lop))]
+            notify([email], f"Leave added for you: {when}", rows, "Leave approved", f"Hi {emp.name}, HR has recorded this leave for you.", accent="#13804a")
+            notify([p for p in dict.fromkeys(data.notify + [data.approver_for(emp)]) if p != email],
+                   f"{emp.name} is on leave for {hr.days_text(days)}: {when}", rows, "Leave approved",
+                   f"{emp.name} will be on leave for {hr.days_text(days)}, {when}.", accent="#13804a")
+            flash("Leave added.")
+            st.rerun()
+
+
+@st.dialog("Correct attendance")
+def fix_attendance(email):
+    staff_only(hr_only=True)
+    data = need_data()
+    emp, today = data.by_email[email], hr.now_ist().date()
+    day = st.date_input("Date", today, max_value=today, format="DD-MM-YYYY")
+    row = data.daily.get((email, day), {})
+    a, b = st.columns(2)
+    start = a.time_input("Check-in", hr.parse_time(row.get("Check In")) or emp.shift[0], key=f"fix_in_{day}", step=300)
+    end = b.time_input("Check-out", hr.parse_time(row.get("Check Out")), key=f"fix_out_{day}", step=300)
+    if st.button("Save attendance", type="primary", width="stretch"):
+        if end and end <= start:
+            st.error("Check-out time must be later than check-in time.")
+            return
+        match = {"Employee Email": email, "Date": day.isoformat()}
+        entry = {"Check In": start.strftime("%H:%M:%S"), "Check Out": end.strftime("%H:%M:%S") if end else "",
+                 "Status": "Corrected", "Last Updated": hr.now_ist().strftime("%H:%M:%S")}
+        if not get_store().update(hr.DAILY, match, entry):
+            get_store().append(hr.DAILY, {**match, "Employee Name": emp.name, **entry})
+        refresh()
+        times = f"{hr.fmt_time(start)} to {hr.fmt_time(end)}"
+        log_activity("Attendance corrected by HR", email, emp.name, f"{hr.fmt_date(day)}: {times}")
+        notify([email], f"Your attendance was corrected: {hr.fmt_date(day)}", [("Date", hr.fmt_date(day, True)), ("Check-in", hr.fmt_time(start)),
+               ("Check-out", hr.fmt_time(end))], "Attendance", f"Hi {emp.name}, HR has corrected your attendance.", reply_to=ME.email)
+        flash("Attendance saved.")
+        st.rerun()
+
+
+def activity_table(rows, person_column=True):
+    if not rows:
+        st.html('<div class="empty">No activity yet.</div>')
+        return
+    columns = ["Time", "Done By", "Action"] + (["Employee Name"] if person_column else []) + ["Details"]
+    st.dataframe(pd.DataFrame(rows)[columns].rename(columns={"Employee Name": "Employee"}), hide_index=True, width="stretch",
+                 column_config={"Details": st.column_config.TextColumn(width="large")})
+
+
+def employee_detail(data, email):
+    e, today = data.by_email[email], hr.now_ist().date()
+    row = directory_row(data, email)
+    with card("employee"):
+        label, tone = hr.live_status(e, data.daily.get((email, today)), data.leaves, data.holidays_for(e), today) if e.active else ("Left", "muted")
+        st.html(person(e, escape(e.designation or e.department), label, tone))
+        if IS_HR:
+            a, b, c, d = st.columns(4)
+            if a.button("Edit details", type="primary", icon=":material/edit:", width="stretch"):
+                edit_employee(email)
+            if b.button("Add leave", icon=":material/beach_access:", width="stretch"):
+                add_leave(email)
+            if c.button("Correct attendance", icon=":material/schedule:", width="stretch"):
+                fix_attendance(email)
+            if d.button("Start exit", icon=":material/logout:", width="stretch", disabled=not e.active):
+                start_exit(email)
+        profile, leave, attendance, activity = st.tabs(["Profile", "Leave", "Attendance", "Activity"])
+        with profile:
+            st.html(details_html(job_details(data, e, private=True) + personal_details(row)))
+        with leave:
+            if e.type == hr.CONSULTANT:
+                tiles([("Comp-off balance", hr.fmt_days(data.comp_balance(e, today)))])
+            else:
+                year = [lv for lv in data.leaves if lv.email == email and lv.status == APPROVED and lv.start.year == today.year]
+                tiles([("Leave balance", hr.fmt_days(data.balance(e, today))), (f"Paid leave in {today.year}", hr.fmt_days(sum(lv.paid for lv in year))),
+                       (f"LOP in {today.year}", hr.fmt_days(sum(lv.lop for lv in year)))])
+            mine = sorted((lv for lv in data.leaves if lv.email == email), key=lambda lv: lv.start, reverse=True)
+            if mine:
+                st.dataframe(pd.DataFrame([{"Dates": hr.fmt_range(lv.start, lv.end), "Days": lv.days, "Type": lv.kind, "Status": lv.status,
+                                            "Paid": lv.paid, "LOP": lv.lop, "Reason": lv.reason, "Document": lv.document} for lv in mine]),
+                             hide_index=True, width="stretch", column_config={"Document": st.column_config.LinkColumn(display_text="Open")})
+            else:
+                st.html('<div class="empty">No leave requests yet.</div>')
+        with attendance:
+            attendance_table(data, e, [today - timedelta(days=i) for i in range(31)], today)
+        with activity:
+            activity_table([r for r in data.raw[hr.ACTIVITY][::-1] if hr.norm_email(r["Employee Email"]) == email][:100], person_column=False)
+
+
 def employees_page():
-    if not IS_HR:
-        st.stop()
+    staff_only()
     data = need_data()
     today = hr.now_ist().date()
     top, action = st.columns([3, 1], vertical_alignment="center")
     with top:
-        page_header("Employees", "The directory drives leave balances, approvals, birthdays and emails.")
+        page_header("Employees", "Everyone's details, leave, attendance and activity." if IS_VIEWER else
+                    "The directory drives leave balances, approvals, birthdays and emails.")
+    if IS_VIEWER:
+        directory_tab(data, today)
+        return
     if action.button("Add employee", type="primary", icon=":material/person_add:", width="stretch"):
         edit_employee()
-    people, bulk, upload = st.tabs(["Directory", "Edit all in a table", "Import from Zoho People"])
+    people, bulk, upload = st.tabs(["Directory", "Edit all in a table", "Import a file"])
     with people:
         gaps = [e.name for e in data.active if e.missing]
         if gaps:
@@ -1282,116 +1701,230 @@ def employees_page():
         if opening:
             st.warning(f"{len(opening)} people joined before this portal started and have no opening balance, so leave they already took in "
                        "Zoho People is not deducted. Enter their current Zoho balance: " + ", ".join(opening[:12]) + ("..." if len(opening) > 12 else ""))
+        unpaid = [e.name for e in data.active if e.variable and e.variable_amount is None]
+        if unpaid:
+            st.caption(f"Variable amount not set for {len(unpaid)}: " + ", ".join(unpaid[:12]) + ("..." if len(unpaid) > 12 else ""))
         no_dob = [e.name for e in data.active if not e.born]
         if no_dob:
             st.caption(f"No date of birth for {len(no_dob)}: " + ", ".join(no_dob[:12]) + ("..." if len(no_dob) > 12 else ""))
-        c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
-        chosen = c1.selectbox("Open an employee", [e.email for e in sorted(data.employees, key=lambda e: e.name.lower())], index=None,
-                              format_func=lambda m: data.by_email[m].name, placeholder="Choose a name to view or edit")
-        if c2.button("Edit details", disabled=not chosen, width="stretch"):
-            edit_employee(chosen)
-        st.dataframe(pd.DataFrame([{
-            "ID": e.emp_id, "Name": e.name, "Department": e.department, "Designation": e.designation, "Type": e.type,
-            "Joined": e.joined, "Birthday": e.born, "Manager": data.by_email[e.manager].name if e.manager in data.by_email else e.manager,
-            "Leave balance": data.balance(e, today), "Active": e.active} for e in data.employees]),
-            hide_index=True, width="stretch", column_config={
-                "Joined": st.column_config.DateColumn(format="DD MMM YYYY"), "Birthday": st.column_config.DateColumn(format="DD MMM YYYY"),
-                "Leave balance": st.column_config.NumberColumn(format="%.1f")})
+        directory_tab(data, today)
     with bulk:
-        st.caption("Useful for filling in many opening balances or birthdays at once. Nothing changes until you save.")
-        columns = [c for c in hr.SCHEMA[hr.DIRECTORY] if c != "Employee Name"]
-        columns.insert(0, "Employee Name")
-        date_columns = ["Date of Joining", "Date of Birth", "Confirmation Date", "Opening Balance Date"]
-        rows = []
-        for r in data.raw[hr.DIRECTORY]:
-            row = {c: r.get(c, "") for c in columns}
-            row.update({c: hr.parse_date(row[c]) for c in date_columns})
-            row["Employment Type"] = hr.employment_type(row["Employment Type"]) or None
-            row["Active"] = hr.employee_from_row(r).active
-            row["Opening Leave Balance"] = hr.to_float(row["Opening Leave Balance"], None)
-            rows.append(row)
-        if rows:
-            frame = pd.DataFrame(rows, columns=columns)
-            for c in date_columns:
-                frame[c] = pd.to_datetime(frame[c])
-            frame["Opening Leave Balance"] = pd.to_numeric(frame["Opening Leave Balance"])
-            settings = {c: st.column_config.DateColumn(format="DD-MM-YYYY", min_value=date(1940, 1, 1)) for c in date_columns}
-            settings["Employment Type"] = st.column_config.SelectboxColumn(options=hr.EMPLOYMENT_TYPES)
-            edited = st.data_editor(frame, hide_index=True, width="stretch", key="bulk_edit", column_config=settings,
-                                    disabled=["Employee Email"])
-            if st.button("Save table", type="primary"):
-                plain = lambda v: "" if pd.isna(v) else v.date().isoformat() if isinstance(v, pd.Timestamp) else v
-                changes = []
-                for old, new in zip(frame.to_dict("records"), edited.to_dict("records")):
-                    diff = {c: plain(new[c]) for c in columns if plain(new[c]) != plain(old[c])}
-                    if "Active" in diff:
-                        diff["Active"] = "Yes" if diff["Active"] else "No"
-                    if "Manager Email" in diff:
-                        diff["Manager Email"] = hr.norm_email(diff["Manager Email"])
-                    if "Opening Leave Balance" in diff and diff["Opening Leave Balance"] != "" and not plain(new["Opening Balance Date"]):
-                        diff["Opening Balance Date"] = today.isoformat()
-                    if diff:
-                        changes.append({"Employee Email": new["Employee Email"], **diff})
-                if changes:
-                    save_employees(changes, f"{len(changes)} people updated.")
-                    st.session_state.pop("bulk_edit", None)
-                    st.rerun()
-                else:
-                    st.info("There are no changes to save.")
+        bulk_tab(data, today)
     with upload:
-        st.markdown("In Zoho People, open **Operations > Employee Information > Employees**, use the **⋯** menu to export the list as "
-                    "XLSX or CSV, and upload it here. People already in the directory are updated, not duplicated.")
-        file = st.file_uploader("Zoho People export", type=["xlsx", "csv"])
-        if file:
-            try:
-                frame = pd.read_csv(file, dtype=str) if file.name.lower().endswith(".csv") else pd.read_excel(file)
-                rows, warnings = hr.rows_from_import(frame.to_dict("records"), data.raw[hr.DIRECTORY], today)
-            except Exception as exc:
-                st.error(f"This file could not be read: {exc}")
-                return
-            if rows:
-                st.write(f"**{len(rows)} people found.** Check the details, then import.")
-                st.dataframe(pd.DataFrame(rows).fillna(""), hide_index=True, width="stretch")
-            for w in warnings:
-                st.warning(w)
-            if not rows:
-                st.error("No employees with a company email were found. The file needs an \"Email address\" column.")
-            elif st.button(f"Import {len(rows)} people", type="primary"):
-                for r in rows:
-                    if r["Employee Email"] not in data.by_email:
-                        r.setdefault("Active", "Yes")
-                        r.setdefault("Employee Name", r["Employee Email"].split("@")[0])
-                save_employees(rows, f"{len(rows)} people imported.")
-                st.rerun()
+        import_tab(data, today)
+
+
+def directory_tab(data, today):
+    chosen = st.selectbox("Open an employee", [e.email for e in sorted(data.employees, key=lambda e: e.name.lower())], index=None,
+                          format_func=lambda m: data.by_email[m].name, placeholder="Choose a name to see everything about them")
+    if chosen:
+        employee_detail(data, chosen)
+    st.dataframe(pd.DataFrame([{
+        "ID": e.emp_id, "Name": e.name, "Department": e.department, "Designation": e.designation, "Type": e.type,
+        "Joined": e.joined, "Birthday": hr.fmt_birthday(e.born), "Manager": data.by_email[e.manager].name if e.manager in data.by_email else e.manager,
+        "Leave balance": data.balance(e, today), "Variable": e.variable or "None", "Variable amount": e.variable_amount,
+        "Phone": e.phone, "Active": e.active} for e in data.employees]),
+        hide_index=True, width="stretch", column_config={
+            "Joined": st.column_config.DateColumn(format="DD MMM YYYY"),
+            "Leave balance": st.column_config.NumberColumn(format="%.1f"),
+            "Variable amount": st.column_config.NumberColumn(format="₹%d")})
+
+
+def bulk_tab(data, today):
+    st.caption("Useful for filling in many opening balances, variable amounts or birthdays at once. Nothing changes until you save. " + BIRTH_HELP)
+    columns = [c for c in hr.SCHEMA[hr.DIRECTORY] if c != "Employee Name"]
+    columns.insert(0, "Employee Name")
+    number_columns = ["Opening Leave Balance", "Variable Amount"]
+    rows = []
+    for r in data.raw[hr.DIRECTORY]:
+        row = {c: r.get(c, "") for c in columns}
+        row.update({c: hr.parse_date(row[c]) for c in DATE_COLUMNS})
+        row.update({c: hr.to_float(row[c], None) for c in number_columns})
+        row["Employment Type"] = hr.employment_type(row["Employment Type"]) or None
+        row["Variable Cycle"] = hr.variable_cycle(row["Variable Cycle"]) or hr.NO_VARIABLE
+        row["Active"] = str(r.get("Active", "")).strip().lower() not in ("no", "false", "inactive", "0")
+        rows.append(row)
+    if not rows:
+        return
+    frame = pd.DataFrame(rows, columns=columns)
+    for c in DATE_COLUMNS:
+        frame[c] = pd.to_datetime(frame[c])
+    for c in number_columns:
+        frame[c] = pd.to_numeric(frame[c])
+    settings = {c: st.column_config.DateColumn(format="DD-MM-YYYY", min_value=date(1900, 1, 1)) for c in DATE_COLUMNS}
+    settings["Employment Type"] = st.column_config.SelectboxColumn(options=hr.EMPLOYMENT_TYPES)
+    settings["Variable Cycle"] = st.column_config.SelectboxColumn(options=[hr.NO_VARIABLE] + list(hr.VARIABLE_CYCLES))
+    edited = st.data_editor(frame, hide_index=True, width="stretch", key="bulk_edit", column_config=settings,
+                            disabled=["Employee Email"])
+    tell = st.checkbox("Email each person what changed (variable pay is never included)", key="bulk_tell")
+    if st.button("Save table", type="primary"):
+        plain = lambda v: "" if pd.isna(v) else v.date().isoformat() if isinstance(v, pd.Timestamp) else v
+        changes = []
+        for old, new in zip(frame.to_dict("records"), edited.to_dict("records")):
+            diff = {c: plain(new[c]) for c in columns if plain(new[c]) != plain(old[c])}
+            if "Active" in diff:
+                diff["Active"] = "Yes" if diff["Active"] else "No"
+            if "Manager Email" in diff:
+                diff["Manager Email"] = hr.norm_email(diff["Manager Email"])
+            if "Opening Leave Balance" in diff and diff["Opening Leave Balance"] != "" and not plain(new["Opening Balance Date"]):
+                diff["Opening Balance Date"] = today.isoformat()
+            if diff:
+                changes.append({"Employee Email": hr.norm_email(new["Employee Email"]), **diff})
+        if changes:
+            save_employees(changes, f"{len(changes)} people updated.", tell=tell)
+            st.session_state.pop("bulk_edit", None)
+            st.rerun()
+        else:
+            st.info("There are no changes to save.")
+
+
+def import_tab(data, today):
+    st.markdown("Upload an employee sheet (XLSX or CSV) with a column for work email. The Zoho People export and your own employee sheet "
+                "both work. People already in the directory are updated, not duplicated, and nobody is emailed.")
+    file = st.file_uploader("Employee sheet", type=["xlsx", "csv"])
+    if not file:
+        return
+    try:
+        frame = pd.read_csv(file, dtype=str) if file.name.lower().endswith(".csv") else pd.read_excel(file)
+        rows, warnings = hr.rows_from_import(frame.to_dict("records"), data.raw[hr.DIRECTORY], today)
+    except Exception as exc:
+        st.error(f"This file could not be read: {exc}")
+        return
+    if rows:
+        st.write(f"**{len(rows)} people found.** Check the details, then import.")
+        st.dataframe(pd.DataFrame(rows).fillna(""), hide_index=True, width="stretch")
+    for w in warnings:
+        st.warning(w)
+    if not rows:
+        st.error("No employees with a company email were found. The file needs a column named Email.")
+    elif st.button(f"Import {len(rows)} people", type="primary"):
+        for r in rows:
+            if r["Employee Email"] not in data.by_email:
+                r.setdefault("Active", "Yes")
+                r.setdefault("Employee Name", r["Employee Email"].split("@")[0])
+        save_employees(rows, f"{len(rows)} people imported.", action="Updated by import")
+        st.rerun()
 
 
 # ============================================================
-# HR: REPORTS
+# HR AND MANAGEMENT: ONBOARDING AND EXIT
 # ============================================================
-def reports_page():
-    if not IS_HR:
-        st.stop()
+def add_task(process, email, name):
+    text = st.session_state.get(f"new_task_{process}_{email}", "").strip()
+    if text:
+        get_store().append(hr.TASKS, {"Task ID": hr.new_id("T"), "Process": process, "Employee Email": email, "Employee Name": name,
+                                      "Task": text, "Owner": st.session_state.get(f"new_owner_{process}_{email}", "HR"),
+                                      "Due": hr.now_ist().date() + timedelta(days=7), "Status": PENDING})
+        log_activity(f"{process} task added", email, name, text)
+        st.session_state[f"new_task_{process}_{email}"] = ""
+        refresh()
+
+
+def onboarding_page():
+    staff_only()
     data = need_data()
     today = hr.now_ist().date()
-    page_header("Reports", "Monthly attendance, LOP and leave balances.")
+    page_header("Onboarding and exit", "Checklists for people joining and leaving. Managers and employees see their own tasks on their home page.")
+    if IS_HR:
+        with card("startprocess"):
+            a, b, c = st.columns([2.2, 1, 1], vertical_alignment="bottom")
+            chosen = a.selectbox("Start for someone already in the directory", [e.email for e in data.active], index=None,
+                                 format_func=lambda m: data.by_email[m].name, placeholder="Choose an employee")
+            if b.button("Start onboarding", width="stretch", disabled=not chosen):
+                confirm_onboarding(chosen)
+            if c.button("Start exit", width="stretch", disabled=not chosen):
+                start_exit(chosen)
+            st.caption("New person? Use Add employee on the Employees page. It can start onboarding in the same step.")
+    groups = {}
+    for r in data.raw[hr.TASKS]:
+        groups.setdefault((r["Process"], hr.norm_email(r["Employee Email"]), r["Employee Name"]), []).append(r)
+    running = {k: g for k, g in groups.items() if any(r["Status"] == PENDING for r in g)}
+    if not running:
+        st.html('<div class="panel empty" style="padding:26px 20px">Nobody is being onboarded or leaving right now.</div>')
+    for (process, email, name), tasks in reversed(running.items()):
+        done = sum(r["Status"] != PENDING for r in tasks)
+        with card(f"process_{process}_{email.split('@')[0]}"):
+            st.html(person(data.by_email.get(email) or hr.Employee(email, name), process, f"{done} of {len(tasks)} done", "info"))
+            st.progress(done / len(tasks))
+            with st.expander("Show the checklist", expanded=len(running) == 1):
+                if IS_HR:
+                    task_list(tasks, "hr", today)
+                    a, b, c = st.columns([3, 1.2, 1], vertical_alignment="bottom")
+                    a.text_input("Add another task", key=f"new_task_{process}_{email}", max_chars=200)
+                    b.selectbox("Who does it", ["HR", "Manager", "Employee"], key=f"new_owner_{process}_{email}")
+                    c.button("Add task", key=f"add_task_{process}_{email}", width="stretch", on_click=add_task, args=(process, email, name))
+                else:
+                    st.dataframe(pd.DataFrame(tasks)[["Task", "Owner", "Due", "Status", "Done By"]], hide_index=True, width="stretch")
+    finished = [k for k in groups if k not in running]
+    if finished:
+        st.caption("Completed: " + ", ".join(f"{name} ({process.lower()})" for process, _, name in finished[::-1][:20]))
+
+
+@st.dialog("Start onboarding?")
+def confirm_onboarding(email):
+    staff_only(hr_only=True)
+    e = need_data().by_email[email]
+    st.write(f"This creates the checklist for **{e.name}**, sends them a welcome email and informs their manager.")
+    if not e.joined:
+        st.error("Add the date of joining first.")
+    elif st.button("Start onboarding", type="primary", width="stretch", key="onboard_go"):
+        start_process("Onboarding", e, e.joined)
+        flash(f"Onboarding started for {e.name}.")
+        st.rerun()
+
+
+# ============================================================
+# HR AND MANAGEMENT: ACTIVITY LOG
+# ============================================================
+def activity_page():
+    staff_only()
+    data = need_data()
+    page_header("Activity log", "Who changed what, and when. Check-ins are on the Reports page.")
+    rows = data.raw[hr.ACTIVITY][::-1]
+    a, b, c = st.columns([1.2, 1.2, 1.6])
+    who = a.selectbox("Employee", ["Everyone"] + sorted({r["Employee Name"] for r in rows if r["Employee Name"]}))
+    kind = b.selectbox("Action", ["All actions"] + sorted({r["Action"] for r in rows}))
+    text = c.text_input("Search").strip().lower()
+    found = [r for r in rows if who in ("Everyone", r["Employee Name"]) and kind in ("All actions", r["Action"])
+             and text in f'{r["Done By"]} {r["Details"]}'.lower()]
+    with card("activity"):
+        activity_table(found[:500])
+    emails = data.raw[hr.EMAIL_LOG][::-1][:50]
+    with card("emaillog"):
+        heading("Automatic emails", "Birthdays, work anniversaries, feedback calls, variable pay, attendance reports and reminders.")
+        if emails:
+            st.dataframe(pd.DataFrame(emails)[["Time", "Type", "Subject", "Status", "Sent To"]], hide_index=True, width="stretch")
+        else:
+            st.html('<div class="empty">None sent yet.</div>')
+
+
+# ============================================================
+# HR AND MANAGEMENT: REPORTS
+# ============================================================
+def reports_page():
+    staff_only()
+    data = need_data()
+    today = hr.now_ist().date()
+    page_header("Reports", "Attendance, absences, leave balances and variable pay.")
     months = [hr.add_months(today.replace(day=1), -i) for i in range(12)]
     chosen = st.selectbox("Month", months, format_func=lambda d: f"{d:%B %Y}")
-    rows = hr.monthly_report(data.active, data.daily, data.leaves, data.holidays, chosen.year, chosen.month, today, data.tracked_from)
+    rows = data.report(data.active, chosen.year, chosen.month, today)
     frame = pd.DataFrame(rows)
     if frame.empty:
         st.info("Add employees first.")
         return
     if data.tracked_from > chosen:
-        st.caption(f"Attendance is counted from {hr.fmt_date(data.tracked_from)}, the first day recorded in the portal.")
-    attendance, balances, daily = st.tabs(["Attendance", "Leave balances", "One employee"])
+        st.caption(f"Attendance is counted from {hr.fmt_date(data.tracked_from)}, as set in Settings.")
+    attendance, balances, variable, daily = st.tabs(["Attendance", "Leave balances", "Variable pay", "One employee"])
     with attendance:
         tiles([("Total LOP days", hr.fmt_days(frame["Total LOP"].sum())), ("Late check-ins", int(frame["Late In"].sum())),
                ("Missed check-outs", int(frame["Missed Check-out"].sum())), ("Short days", int(frame["Short Hours"].sum()))])
         st.dataframe(frame.drop(columns=["Email", "Manager Email"]), hide_index=True, width="stretch")
         a, b = st.columns(2)
-        a.download_button("Download CSV", frame.to_csv(index=False).encode("utf-8-sig"), f"attendance_{chosen:%Y_%m}.csv",
-                          "text/csv", icon=":material/download:", width="stretch")
-        if b.button("Email each manager their team's report", icon=":material/mail:", width="stretch"):
+        a.download_button("Download Excel report", lambda: hr.attendance_workbook(data, chosen.year, chosen.month, today)[0],
+                          f"attendance_{chosen:%Y_%m}.xlsx", hr.XLSX, icon=":material/download:", width="stretch",
+                          help="Includes every absence with its leave approval, and all late check-ins.")
+        if IS_HR and b.button("Email each manager their team's report", icon=":material/mail:", width="stretch"):
             email_reports(frame, chosen, data)
     with balances:
         table = pd.DataFrame([{"Employee ID": e.emp_id, "Employee": e.name, "Type": "Probation" if e.on_probation(today) else e.type,
@@ -1400,6 +1933,16 @@ def reports_page():
         st.dataframe(table, hide_index=True, width="stretch")
         st.download_button("Download CSV", table.to_csv(index=False).encode("utf-8-sig"), f"leave_balances_{today}.csv", "text/csv",
                            icon=":material/download:")
+    with variable:
+        st.caption(f"HR gets this list by email on the {hr.VARIABLE_EMAIL_DAY}rd of every month. Set each person's cycle and amount on the Employees page.")
+        when = st.selectbox("Due in", [hr.add_months(today.replace(day=1), i) for i in range(12)], format_func=lambda d: f"{d:%B %Y}")
+        due = hr.variable_rows(data, hr.variable_due(data, when.year, when.month))
+        if due:
+            st.dataframe(pd.DataFrame(due, columns=hr.VARIABLE_HEADERS).astype(str), hide_index=True, width="stretch")
+            st.download_button("Download Excel", lambda: hr.make_workbook([("Variable pay", hr.VARIABLE_HEADERS, due)]),
+                               f"variable_pay_{when:%Y_%m}.xlsx", hr.XLSX, icon=":material/download:")
+        else:
+            st.html(f'<div class="empty">Nobody has variable pay due in {when:%B %Y}.</div>')
     with daily:
         email = st.selectbox("Employee", [e.email for e in data.active], format_func=lambda m: data.by_email[m].name)
         last = calendar.monthrange(chosen.year, chosen.month)[1]
@@ -1431,6 +1974,7 @@ def email_reports(frame, month, data):
         try:
             with st.spinner("Sending..."):
                 failed = mailer.send(messages)
+            log_activity("Attendance reports emailed to managers", details=f"{month:%B %Y}")
             flash(f"Reports sent to {len(messages) - len(failed)} of {len(messages)} managers.")
             st.rerun()
         except Exception as exc:
@@ -1443,12 +1987,12 @@ def email_reports(frame, month, data):
 def save_setting(key, value):
     if not get_store().update(hr.SETTINGS, {"Key": key}, {"Value": value}):
         get_store().append(hr.SETTINGS, {"Key": key, "Value": value})
+    log_activity("Setting changed", details=f"{key}: {value}")
     refresh()
 
 
 def settings_page():
-    if not IS_HR:
-        st.stop()
+    staff_only(hr_only=True)
     data = need_data()
     today = hr.now_ist().date()
     page_header("Settings", "Who gets emails, holidays and system checks.")
@@ -1457,20 +2001,22 @@ def settings_page():
         with st.form("notify_form", border=False):
             people = st.text_input("Email these people whenever a leave is approved or cancelled", ", ".join(data.notify),
                                    help="Separate addresses with commas.")
+            viewers = st.text_input("Management (can see every employee's details, leave, attendance and variable pay, but not change them)",
+                                    ", ".join(sorted(data.viewers)))
             admins = st.text_input("Extra HR admins (full access to this section)", ", ".join(sorted(data.admins - {HR_EMAIL})))
             if st.form_submit_button("Save", type="primary"):
-                wrong = [e for e in hr.split_emails(people) + hr.split_emails(admins) if not hr.is_company_email(e)]
+                wrong = [e for e in hr.split_emails(people) + hr.split_emails(viewers) + hr.split_emails(admins) if not hr.is_company_email(e)]
                 if wrong:
                     st.error(f"Only {COMPANY_DOMAIN} addresses can be used: " + ", ".join(wrong))
                 elif not hr.split_emails(people):
                     st.error("Enter at least one address for leave notifications.")
                 else:
-                    save_setting(hr.SET_NOTIFY, ", ".join(hr.split_emails(people)))
-                    save_setting(hr.SET_ADMINS, ", ".join(hr.split_emails(admins)))
+                    for key, new, old in ((hr.SET_NOTIFY, people, data.notify), (hr.SET_VIEWERS, viewers, data.viewers),
+                                          (hr.SET_ADMINS, admins, data.admins - {HR_EMAIL})):
+                        if set(hr.split_emails(new)) != set(old):
+                            save_setting(key, ", ".join(hr.split_emails(new)))
                     flash("Settings saved.")
                     st.rerun()
-        if len(data.notify) < 2:
-            st.warning("Only HR gets leave approval emails now. Add Abhishek Singh's email address above, separated by a comma.")
     a, b = st.columns(2, gap="medium")
     with a, card("holidaysetup"):
         heading("Holidays", "Holidays are not counted as leave or absence.")
@@ -1478,26 +2024,41 @@ def settings_page():
             x, y = st.columns([1.4, 1])
             name = x.text_input("Holiday")
             day = y.date_input("Date", None, format="DD-MM-YYYY")
+            some = st.checkbox("Only for selected employees")
             if st.form_submit_button("Add holiday"):
                 if not name.strip() or not day:
                     st.error("Enter a name and a date.")
-                elif day in data.holidays:
+                elif day in data.holidays or day in data.partial_holidays:
                     st.error("There is already a holiday on that date.")
                 else:
-                    get_store().append(hr.HOLIDAYS, {"Date": day, "Holiday": name.strip()})
+                    get_store().append(hr.HOLIDAYS, {"Date": day, "Holiday": name.strip(), "Applies To": hr.SELECTED_ONLY if some else ""})
+                    log_activity("Holiday added", details=f"{name.strip()}, {hr.fmt_date(day)}")
                     refresh()
-                    flash("Holiday added.")
+                    flash("Holiday added." + (" Now choose who gets it." if some else ""))
                     st.rerun()
-        coming = sorted((d, n) for d, n in data.holidays.items() if d >= today)
-        if not any(d.year > today.year for d, _ in coming) and today.month >= 11:
+        coming = sorted([(d, n, None) for d, n in data.holidays.items() if d >= today] +
+                        [(d, n, who) for d, (n, who) in data.partial_holidays.items() if d >= today], key=lambda h: h[0])
+        if not any(d.year > today.year for d, _, _ in coming) and today.month >= 11:
             st.warning(f"No holidays are listed for {today.year + 1} yet.")
-        for d, n in coming:
-            x, y = st.columns([4, 1], vertical_alignment="center")
-            x.write(f"{n}, {hr.fmt_date(d, True)}")
-            if y.button("Remove", key=f"hol_{d}"):
-                get_store().delete(hr.HOLIDAYS, {"Date": d.isoformat()})
-                refresh()
-                st.rerun()
+        for d, n, who in coming:
+            x, y = st.columns([3.2, 1.3], vertical_alignment="center")
+            x.write(f"{n}, {hr.fmt_date(d, True)}" + ("" if who is None else f"  \n:orange[Selected employees: {len(who) or 'nobody chosen yet'}]"))
+            with y.popover("Change", width="stretch"):
+                if who is not None:
+                    emails = [e.email for e in data.active]
+                    picked = st.multiselect("Who gets this holiday", emails, sorted(who & set(emails)), key=f"who_{d}",
+                                            format_func=lambda m: data.by_email[m].name)
+                    if st.button("Save people", key=f"save_who_{d}", type="primary", width="stretch"):
+                        get_store().update(hr.HOLIDAYS, {"Date": d.isoformat()}, {"Applies To": ", ".join(picked) or hr.SELECTED_ONLY})
+                        log_activity("Holiday changed", details=f"{n}: {len(picked)} people")
+                        refresh()
+                        flash("Holiday saved.")
+                        st.rerun()
+                if st.button("Remove holiday", key=f"hol_{d}", width="stretch"):
+                    get_store().delete(hr.HOLIDAYS, {"Date": d.isoformat()})
+                    log_activity("Holiday removed", details=f"{n}, {hr.fmt_date(d)}")
+                    refresh()
+                    st.rerun()
     with b, card("system"):
         heading("System")
         st.link_button("Open the HR Google Sheet", get_store().url, icon=":material/table:", width="stretch")
@@ -1508,18 +2069,35 @@ def settings_page():
                 st.success(f"Sent to {ME.email}.") if sent else st.error(failed[0][1])
             except Exception as exc:
                 st.error(f"The email could not be sent: {exc}")
-        if st.button("Send today's birthday and anniversary emails now", icon=":material/cake:", width="stretch"):
+        if st.button("Send all automatic emails that are due now", icon=":material/schedule_send:", width="stretch"):
             try:
                 with st.spinner("Sending..."):
-                    sent = hr.send_daily_wishes(get_store(), get_mailer())
+                    sent = hr.send_scheduled_emails(get_store(), get_mailer())
                 refresh()
-                st.success("Sent: " + ", ".join(sent)) if sent else st.info("Nothing to send. Today's emails are already sent, there are none today, or it is before 8 AM.")
+                st.success("Sent: " + ", ".join(sent)) if sent else st.info("Nothing to send. Everything due is already sent, or it is before 8 AM.")
             except Exception as exc:
                 st.error(f"The emails could not be sent: {exc}")
-        log = data.raw[hr.EMAIL_LOG][::-1][:10]
-        if log:
-            st.caption("Recent birthday and anniversary emails")
-            st.dataframe(pd.DataFrame(log)[["Time", "Subject", "Status", "Sent To"]], hide_index=True, width="stretch")
+        start = st.date_input("Count attendance from", data.tracked_from, format="DD-MM-YYYY",
+                              help="Days before this are not counted as absent in reports.")
+        if st.button("Save attendance start", width="stretch", disabled=start == data.tracked_from):
+            save_setting(hr.SET_TRACK, start.isoformat())
+            flash("Settings saved.")
+            st.rerun()
+    with card("schedule"):
+        heading("What the portal emails by itself")
+        st.markdown(f"""
+| When | What | Who gets it |
+|---|---|---|
+| Birthday | Birthday wishes | Everyone |
+| Work anniversary | Congratulations | Everyone |
+| {hr.FEEDBACK_AFTER_DAYS} days after a work anniversary | Reminder for the yearly feedback call | Reporting manager |
+| {hr.VARIABLE_EMAIL_DAY}rd of the month | Variable pay sheet | HR |
+| Last day of the month, 8 PM | Attendance, absence and late report | HR |
+| {hr.PROBATION_REMINDER_DAYS} days before probation ends | Reminder to confirm or extend | Reporting manager and HR |
+| Leave request waiting {hr.PENDING_REMINDER_DAYS} days | Reminder to decide | Reporting manager |
+| Onboarding or exit task overdue | Weekly reminder | Whoever has the task |
+""")
+        st.caption("Emails go out when anyone opens the portal after the time above. If nobody opens it that day, they go out at the next visit.")
 
 
 # ============================================================
@@ -2400,16 +2978,18 @@ if not hr.is_company_email(user_email) or st.user.get("email_verified") is False
 
 ME = hr.Employee(user_email, st.user.get("name") or user_email.split("@")[0])
 IS_HR = user_email == HR_EMAIL
+IS_VIEWER = False  # management: sees every employee, changes nothing
 APPROVER = IS_HR
 try:
     _data = load_data()
     ME = _data.by_email.get(user_email, ME)
     IS_HR = user_email in _data.admins
+    IS_VIEWER = not IS_HR and user_email in _data.viewers
     APPROVER = can_approve(_data)
 except Exception:
     pass  # each page explains the problem; the chatbot and other services still work
 
-if not ME.active and not IS_HR:
+if not ME.active and not (IS_HR or IS_VIEWER):
     st.error("Your employee record is marked inactive. Please contact HR.")
     if st.button("Sign out"):
         st.logout()
@@ -2421,6 +3001,7 @@ if not ME.active and not IS_HR:
 PAGES = {
     "home": st.Page(home_page, title="Home", icon=":material/home:", default=True),
     "time_off": st.Page(time_off_page, title="Time off", icon=":material/beach_access:", url_path="time-off"),
+    "profile": st.Page(profile_page, title="My profile", icon=":material/account_circle:", url_path="profile"),
     "attendance": st.Page(attendance_page, title="Attendance", icon=":material/schedule:", url_path="attendance"),
     "team": st.Page(team_page, title="Team", icon=":material/groups:", url_path="team"),
     "announcements": st.Page(announcements_page, title="Announcements", icon=":material/campaign:", url_path="announcements"),
@@ -2428,25 +3009,33 @@ PAGES = {
     "reimbursements": st.Page(reimbursement_page, title="Reimbursements", icon=":material/receipt_long:", url_path="reimbursements"),
     "referrals": st.Page(job_referral_page, title="Job referrals", icon=":material/person_search:", url_path="referrals"),
 }
-menu = {"My space": [PAGES[k] for k in ("home", "time_off", "attendance", "team", "announcements")],
+menu = {"My space": [PAGES[k] for k in ("home", "profile", "time_off", "attendance", "team", "announcements")],
         "Services": [PAGES[k] for k in ("policy", "reimbursements", "referrals")]}
 if APPROVER or IS_HR:
     PAGES["approvals"] = st.Page(approvals_page, title="Approvals", icon=":material/task_alt:", url_path="approvals")
-    menu["My space"].insert(3, PAGES["approvals"])
-if IS_HR:
-    menu["HR admin"] = [
+    menu["My space"].insert(4, PAGES["approvals"])
+if IS_HR or IS_VIEWER:
+    menu["HR admin" if IS_HR else "Management"] = [
         st.Page(employees_page, title="Employees", icon=":material/badge:", url_path="employees"),
+        st.Page(onboarding_page, title="Onboarding and exit", icon=":material/checklist:", url_path="onboarding"),
         st.Page(reports_page, title="Reports", icon=":material/bar_chart:", url_path="reports"),
-        st.Page(settings_page, title="Settings", icon=":material/settings:", url_path="settings"),
-    ]
-page = st.navigation(menu)
+        st.Page(activity_page, title="Activity log", icon=":material/history:", url_path="activity"),
+    ] + ([st.Page(settings_page, title="Settings", icon=":material/settings:", url_path="settings")] if IS_HR else [])
+page = st.navigation(menu, expanded=True)
 
 with st.sidebar:
-    st.markdown(f"**{ME.name}**  \n{ME.email}" + ("  \nHR admin" if IS_HR else ""))
+    st.markdown(f"**{ME.name}**  \n{ME.email}" + ("  \nHR admin" if IS_HR else "  \nManagement" if IS_VIEWER else ""))
     st.link_button("Message HR", DIRECT_GOOGLE_CHAT_HR, icon=":material/chat:", width="stretch")
     if st.button("Sign out", icon=":material/logout:", width="stretch"):
         st.session_state.clear()
         st.logout()
+
+_now = hr.now_ist()
+if _now.hour >= hr.WISHES_FROM_HOUR:
+    try:
+        start_scheduled_emails(f"{_now.date()} {'evening' if _now.hour >= hr.MONTH_END_HOUR else 'morning'}")
+    except Exception as exc:
+        print(f"Automatic emails could not start: {exc}")
 
 show_flash()
 page.run()

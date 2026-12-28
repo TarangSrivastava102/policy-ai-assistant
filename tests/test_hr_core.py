@@ -212,11 +212,11 @@ def directory():
 
 def test_wishes_go_out_once():
     store, mail = MemoryStore(DIRECTORY=directory()), FakeMailer()
-    assert h.send_daily_wishes(store, mail, datetime(2026, 6, 1, 7, 59)) == []
-    sent = h.send_daily_wishes(store, mail, datetime(2026, 6, 1, 9, 0))
+    assert h.send_scheduled_emails(store, mail, datetime(2026, 6, 1, 7, 59)) == []
+    sent = h.send_scheduled_emails(store, mail, datetime(2026, 6, 1, 9, 0))
     assert len(sent) == 3  # one birthday, two anniversaries
     assert len(mail.sent) == 6 and {m["To"] for m in mail.sent} == {"asha@thegermanemedia.com", "bala@thegermanemedia.com"}
-    assert h.send_daily_wishes(store, mail, datetime(2026, 6, 1, 9, 5)) == []
+    assert h.send_scheduled_emails(store, mail, datetime(2026, 6, 1, 9, 5)) == []
     assert len(mail.sent) == 6
 
 
@@ -322,4 +322,130 @@ def test_store_keeps_existing_sheet_data():
     assert len(data.employees) == 2 and data.holidays[date(2026, 12, 31)] == "New Year Eve"
     assert data.notify == [h.HR_EMAIL]
     h.SheetStore(book)  # a second start changes nothing
-    assert len(book.sheets[h.HOLIDAYS].grid) == 9
+    assert len(book.sheets[h.HOLIDAYS].grid) == len(h.STARTING_HOLIDAYS) + 1
+
+
+def test_variable_cycles():
+    e = emp(joined=date(2026, 6, 17), variable="Half-Yearly")
+    due = [(y, m) for y in (2026, 2027) for m in range(1, 13) if h.variable_period(e, y, m)]
+    assert due == [(2026, 12), (2027, 6), (2027, 12)]
+    assert h.variable_period(e, 2026, 12) == (date(2026, 6, 17), date(2026, 12, 16))
+    e.variable_from = date(2026, 4, 1)
+    assert h.variable_period(e, 2026, 10) and not h.variable_period(e, 2026, 12)
+    assert [h.variable_cycle(x) for x in ("Half  Yearly", "HALF YEARLY", "YEARLY", "NO VARIABLE", "")] == \
+        ["Half-Yearly", "Half-Yearly", "Yearly", "", ""]
+
+
+def test_company_sheet_import():
+    rows, warn = h.rows_from_import([
+        {"NAME": "ASHA RAO", "BIRTHDAY": datetime(1995, 4, 9), "DATE OF JOINING": datetime(2023, 2, 7),
+         "VARIABLE DISBURED ": "Half Yearly", "EMAIL": "asha@thegermanemedia.com", "DESIGNATION": "Ad Ops Lead",
+         "TEAM": "AD OPS ", "REPORTING MANAGER": "boss@thegermanemedia.com"},
+        {"NAME": "BALA K", "BIRTHDAY": datetime(2025, 12, 20), "DATE OF JOINING": "26/03/ 2024", "VARIABLE DISBURED ": "NO VARIABLE",
+         "EMAIL": "Bala@thegermanemedia.com", "DESIGNATION": "Content Intern", "TEAM": "CONTENT ACQUISTION TEAM"}], [], date(2026, 12, 28))
+    assert not warn
+    assert rows[0]["Department"] == "Ad Operations" and rows[0]["Employment Type"] == h.FULL_TIME
+    assert rows[0]["Variable Cycle"] == "Half-Yearly" and rows[0]["Manager Email"] == "boss@thegermanemedia.com"
+    assert rows[1]["Date of Joining"] == "2024-03-26" and rows[1]["Employment Type"] == h.INTERN
+    assert rows[1]["Date of Birth"] == "1904-12-20" and rows[1]["Variable Cycle"] == h.NO_VARIABLE
+    bala = h.employee_from_row(rows[1])
+    assert bala.shift[0].minute == 30 and h.occurs_on(bala.born, date(2026, 12, 20)) and bala.variable == ""
+
+
+def test_select_employee_holidays():
+    data = h.Data(MemoryStore(HOLIDAYS=[{"Date": "2027-03-22", "Holiday": "Holi"},
+                                        {"Date": "2027-03-09", "Holiday": "Eid", "Applies To": "asha@thegermanemedia.com"},
+                                        {"Date": "2027-04-15", "Holiday": "Ram Navami", "Applies To": h.SELECTED_ONLY}]).read_all())
+    assert set(data.holidays_for("asha@thegermanemedia.com")) == {date(2027, 3, 22), date(2027, 3, 9)}
+    assert set(data.holidays_for("bala@thegermanemedia.com")) == {date(2027, 3, 22)}
+
+
+def run_at(store, *when):
+    mail = FakeMailer()
+    h.send_scheduled_emails(store, mail, datetime(*when))
+    return mail.sent
+
+
+def boss_team():
+    boss = "boss@thegermanemedia.com"
+    return [{"Employee Email": boss, "Employee Name": "Boss", "Active": "Yes", "Employment Type": h.FULL_TIME, "Date of Joining": "2020-03-01"},
+            {"Employee Email": "asha@thegermanemedia.com", "Employee Name": "Asha", "Active": "Yes", "Employment Type": h.FULL_TIME,
+             "Date of Joining": "2025-06-01", "Manager Email": boss, "Variable Cycle": "Half-Yearly", "Variable Amount": "25000"}]
+
+
+def test_feedback_call_goes_to_manager_five_days_later():
+    store = MemoryStore(DIRECTORY=boss_team())
+    subjects = lambda sent: [(m["To"], m["Subject"]) for m in sent if "feedback" in m["Subject"]]
+    assert subjects(run_at(store, 2026, 6, 5, 9)) == []
+    assert subjects(run_at(store, 2026, 6, 6, 9)) == [("boss@thegermanemedia.com", "Please schedule a yearly feedback call with Asha")]
+    assert subjects(run_at(store, 2026, 6, 7, 9)) == []
+
+
+def test_missed_weekend_birthday_is_sent_as_belated():
+    store = MemoryStore(DIRECTORY=directory())
+    assert any("Belated" in m["Subject"] for m in run_at(store, 2026, 6, 3, 9))
+    assert not run_at(store, 2026, 6, 4, 9)
+
+
+def test_variable_email_on_the_23rd():
+    import io
+    from openpyxl import load_workbook
+    store = MemoryStore(DIRECTORY=boss_team())
+    assert not run_at(store, 2026, 12, 22, 9)
+    sent = run_at(store, 2026, 12, 24, 9)  # nobody opened the portal on the 23rd
+    assert [m["To"] for m in sent] == [h.HR_EMAIL] and "1 person" in sent[0]["Subject"]
+    file = next(sent[0].iter_attachments())
+    ws = load_workbook(io.BytesIO(file.get_content())).active
+    assert [c.value for c in ws[2]][1] == "Asha" and ws[2][8].value == 25000
+    assert not run_at(store, 2026, 12, 25, 9)
+    assert "0 people" in run_at(store, 2027, 1, 23, 9)[0]["Subject"]
+
+
+def test_month_end_report():
+    import io
+    from openpyxl import load_workbook
+    mail = "asha@thegermanemedia.com"
+    store = MemoryStore(
+        DIRECTORY=boss_team(), SETTINGS=[{"Key": h.SET_TRACK, "Value": "2026-06-24"}, {"Key": h.SET_START, "Value": "2026-06-01"}],
+        DAILY=[{"Employee Email": mail, "Date": "2026-06-24", "Check In": "10:40:00", "Check Out": "19:40:00"}],
+        LEAVES=[{"Request ID": "1", "Employee Email": mail, "Employee Name": "Asha", "From": "2026-06-25", "To": "2026-06-25",
+                 "Days": 1, "Status": "Approved", "Paid Days": 1, "Reason": "=1+1", "Leave Type": h.CASUAL},
+                {"Request ID": "2", "Employee Email": mail, "Employee Name": "Asha", "From": "2026-06-26", "To": "2026-06-26",
+                 "Days": 1, "Status": "Rejected", "Leave Type": h.CASUAL}])
+    report = lambda sent: [m for m in sent if "Attendance report" in m["Subject"]]
+    assert not report(run_at(store, 2026, 6, 30, 19))
+    sent = report(run_at(store, 2026, 6, 30, 20, 10))
+    assert len(sent) == 1 and sent[0]["To"] == h.HR_EMAIL
+    assert not report(run_at(store, 2026, 7, 1, 9))
+    book = load_workbook(io.BytesIO(next(sent[0].iter_attachments()).get_content()))
+    rows = [r for r in book["Absences and leave"].iter_rows(values_only=True) if r[0] == "Asha"]
+    assert [(r[2][:11], r[4], r[5], r[6]) for r in rows] == [
+        ("Thu, 25 Jun", "On leave", "Approved", "Paid"), ("Fri, 26 Jun", "Absent", "Rejected", "LOP"),
+        ("Mon, 29 Jun", "Absent", "No request", "LOP"), ("Tue, 30 Jun", "Absent", "No request", "LOP")]
+    assert book["Absences and leave"]["H2"].data_type != "f"
+    assert [r[4:6] for r in book["Late check-ins"].iter_rows(values_only=True, min_row=2)] == [("10:40 AM", 40)]
+    asha = next(r for r in book["Summary"].iter_rows(values_only=True) if r[1] == "Asha")
+    assert asha[3:10] == (5, 1, 1, 0, 3, 3, 1)
+
+
+def test_month_end_report_waits_for_the_attendance_start_date():
+    store = MemoryStore(DIRECTORY=boss_team(), SETTINGS=[{"Key": h.SET_TRACK, "Value": "2026-07-01"}])
+    assert not [m for m in run_at(store, 2026, 6, 30, 21) if "Attendance" in m["Subject"]]
+
+
+def test_probation_and_pending_reminders():
+    team = boss_team() + [{"Employee Email": "new@thegermanemedia.com", "Employee Name": "New", "Active": "Yes", "Employment Type": h.FULL_TIME,
+                           "Date of Joining": "2026-03-20", "Manager Email": "boss@thegermanemedia.com"}]
+    store = MemoryStore(DIRECTORY=team, LEAVES=[{"Request ID": "9", "Employee Email": "new@thegermanemedia.com", "Employee Name": "New",
+                        "From": "2026-07-01", "To": "2026-07-01", "Days": 1, "Status": "Pending", "Approver Email": "boss@thegermanemedia.com",
+                        "Submitted At": "2026-06-08 10:00:00"}])
+    sent = run_at(store, 2026, 6, 10, 9)
+    assert sorted((m["To"], m["Subject"][:15]) for m in sent if "robation" in m["Subject"]) == [
+        ("boss@thegermanemedia.com", "New's probation"), (h.HR_EMAIL, "New's probation")]
+    assert [m["To"] for m in sent if "Reminder" in m["Subject"]] == ["boss@thegermanemedia.com"]
+    assert not run_at(store, 2026, 6, 11, 9)
+
+
+def test_last_working_day_ends_access():
+    row = {"Employee Email": "a@thegermanemedia.com", "Active": "Yes", "Last Working Day": "2020-01-01"}
+    assert not h.employee_from_row(row).active
