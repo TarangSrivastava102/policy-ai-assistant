@@ -1,6 +1,7 @@
 import ast
 import base64
 import calendar
+import importlib
 import io
 import json
 import re
@@ -15,6 +16,14 @@ import streamlit as st
 from pypdf import PdfReader
 
 import hr_core as hr
+
+# After a GitHub update, Streamlit can run the new app.py with the old hr_core.py
+# still in memory. Load hr_core.py again whenever the file has changed.
+_hr_file_time = Path(hr.__file__).stat().st_mtime_ns
+if getattr(hr, "loaded_file_time", None) != _hr_file_time:
+    importlib.reload(hr)
+    hr.loaded_file_time = _hr_file_time
+
 from hr_core import APPROVED, CANCELLED, COMP_OFF, CASUAL, HR_EMAIL, PENDING, REJECTED
 
 # Optional Google integrations
