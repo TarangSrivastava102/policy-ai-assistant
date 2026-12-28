@@ -159,11 +159,6 @@ div[class*="st-key-card"] { box-shadow:0 1px 2px rgba(31,36,55,.04); }
 .ann { padding:13px 0; border-bottom:1px solid #f0f2f7; color:var(--ink); } .ann:last-child { border-bottom:0; }
 .ann .t { font-weight:700; font-size:15px; } .ann .m { font-size:14px; margin-top:5px; line-height:1.55; overflow-wrap:anywhere; }
 
-.login-l { padding:4vh 20px 0 0; color:var(--ink); }
-.login-l img { width:84px; }
-.login-l h1 { font-size:38px; line-height:1.2; margin:22px 0 12px; padding:0; color:var(--ink); }
-.login-l p { font-size:16px; line-height:1.6; color:var(--soft); max-width:540px; margin:0 0 26px; }
-.login-l li { margin:0 0 13px; font-size:15px; line-height:1.5; } .login-l ul { padding-left:20px; max-width:540px; }
 @media (max-width:760px) {
   [data-testid="stMainBlockContainer"] { padding:3.2rem .9rem 4rem; }
   .cover { flex-direction:column; align-items:flex-start; } .cover .right { text-align:left; }
@@ -2953,25 +2948,99 @@ def policy_page():
 # ============================================================
 # LOGIN
 # ============================================================
+LOGIN_ART = APP_DIR / "login"
+
+# The network from the logo: corners and dots in the logo's own coordinates
+NETWORK_LINES = ("658,477 790,454 879,533 930,692 735,692", "658,477 879,533", "790,454 735,692", "658,477 735,692", "645,601 774,509 602,763",
+                 "735,692 879,533 742,789", "590,547 735,692", "602,763 571,655 590,547", "571,655 645,601", "735,692 602,763 742,789 735,692")
+NETWORK_DOTS = ((774, 509), (879, 533), (645, 601), (735, 692), (602, 763), (742, 789))
+
+# The same idea on the left: what the portal does, joined up. (x, y, label, label position)
+SERVICES = ((70, 60, "Attendance", "above"), (285, 34, "Time off", "above"), (180, 178, "Policies", "below"),
+            (430, 142, "Reimbursements", "below"), (560, 40, "Referrals", "above"))
+SERVICE_LINES = ("70,60 285,34 560,40 430,142 180,178 70,60", "285,34 430,142", "285,34 180,178", "430,142 820,150", "560,40 820,150")
+
+
+def network_svg(box, paths, dots, line, dot, width, radius, delay):
+    """The network as an image that draws itself. st.html removes inline SVG, so it goes in an <img>."""
+    lines = "".join(f'<polyline pathLength="1" points="{p}"/>' for p in paths)
+    circles = "".join(f'<circle cx="{x}" cy="{y}" r="{radius}"/>' for x, y in dots)
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="{box}"><style>
+polyline {{ fill:none; stroke:{line}; stroke-width:{width}; stroke-linejoin:round; stroke-linecap:round; stroke-dasharray:1; animation:d 1.5s {delay}s both ease-out; }}
+circle {{ fill:{dot}; animation:i .5s {delay + 1}s both; }}
+@keyframes d {{ from {{ stroke-dashoffset:1; }} to {{ stroke-dashoffset:0; }} }}
+@keyframes i {{ from {{ opacity:0; }} to {{ opacity:1; }} }}
+@media (prefers-reduced-motion:reduce) {{ * {{ animation:none !important; }} }}
+</style>{lines}{circles}</svg>"""
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()
+
+
+@st.cache_data(show_spinner=False)
+def login_art(name):
+    kind = "font/woff2" if name.endswith("woff2") else "image/png"
+    return f"data:{kind};base64,{base64.b64encode((LOGIN_ART / name).read_bytes()).decode()}"
+
+
+LOGIN_CSS = """
+<style>
+@font-face { font-family:"Login Serif"; src:url(FONT) format("woff2"); font-weight:500; }
+@property --sweep { syntax:"\\3c angle\\3e "; inherits:false; initial-value:360deg; }
+[data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"], [data-testid="stToolbarActions"] { display:none; }
+.stApp { background:radial-gradient(90vw 90vw at 78% 45%, #3b4470 0%, #262a40 48%, #191c2d 100%); overflow-x:hidden; }
+[data-testid="stMainBlockContainer"] { max-width:1480px; min-height:100vh; padding:24px clamp(20px, 4.5vw, 80px); display:flex; flex-direction:column; justify-content:center; }
+[data-testid="stMainBlockContainer"] > * { flex:0 0 auto !important; height:auto !important; }
+.lg-date { color:#aab2d0; font-size:16px; }
+.lg-hi { font-family:"Login Serif", Georgia, serif; font-weight:500; color:#fff; font-size:clamp(40px, 4.6vw, 70px); line-height:1.06; letter-spacing:-.015em; margin:12px 0 20px; }
+.lg-say { color:#d3d8ea; font-size:18px; line-height:1.6; max-width:31em; }
+.lg-map { position:relative; width:100%; max-width:640px; aspect-ratio:640/220; margin-top:48px; }
+.lg-map img { position:absolute; left:0; top:0; width:128.125%; max-width:none; }
+.lg-map span { position:absolute; transform:translate(-50%, -50%); color:#fff; font-size:16px; font-weight:600; white-space:nowrap; animation:lg-in .6s 1.6s both; }
+.st-key-login_disc { position:relative; width:min(100%, 82vh, 660px); aspect-ratio:1; margin:0 auto; container-type:inline-size; border-radius:50%; background:#fff;
+                     display:flex; flex-direction:column; align-items:center; justify-content:center; gap:0; box-shadow:0 30px 90px rgba(8,10,22,.45); }
+.st-key-login_disc::before { content:""; position:absolute; inset:2.5%; background:url(RING) center/contain no-repeat; pointer-events:none;
+                     -webkit-mask-image:conic-gradient(from 25deg, #000 var(--sweep), transparent var(--sweep));
+                     mask-image:conic-gradient(from 25deg, #000 var(--sweep), transparent var(--sweep)); animation:lg-paint 1.7s cubic-bezier(.5,0,.2,1) both; }
+.st-key-login_disc > div { width:auto; position:relative; }
+.lg-mark { display:flex; flex-direction:column; align-items:center; }
+.lg-mark img.net { width:19cqw; }
+.lg-mark img.word { width:32cqw; margin:1.6cqw 0 3cqw; }
+.st-key-login_disc button { min-height:max(42px, 7.4cqw); padding:0 max(18px, 4.6cqw); border-radius:30px; }
+.st-key-login_disc button p { font-size:16px; font-weight:600; }
+.lg-note { color:#d3d8ea; font-size:15px; text-align:center; margin-top:4px; }
+@keyframes lg-paint { from { --sweep:0deg; } to { --sweep:360deg; } }
+@keyframes lg-in { from { opacity:0; } to { opacity:1; } }
+@media (max-width:1000px) { .lg-map { display:none; } .st-key-login_disc button { padding:0 14px; } }
+@media (max-width:640px) {
+  [data-testid="stMainBlockContainer"] { padding:28px 16px; justify-content:flex-start; }
+  .lg-hi { margin:8px 0 12px; } .lg-say { font-size:16px; }
+  .st-key-login_disc { width:min(100%, 420px); } .st-key-login_disc button p { font-size:15px; }
+}
+@media (prefers-reduced-motion:reduce) { .st-key-login_disc::before, .lg-map span { animation:none !important; } }
+</style>"""
+
+
 def login_page():
-    logo = (f'<img alt="Germane Media logo" src="data:image/png;base64,{base64.b64encode(LOGO.read_bytes()).decode()}">'
-            if LOGO.exists() else avatar("Germane Media", big=True))
-    left, right = st.columns([1.25, 1], gap="large", vertical_alignment="center")
-    left.html(f'<div class="login-l">{logo}<h1>Germane Media HR Portal</h1>'
-              '<p>Attendance, leave, reimbursements, referrals and company policy in one place.</p><ul>'
-              '<li>Check in and out, and see your hours for the week</li>'
-              '<li>Apply for leave and follow your balance</li>'
-              '<li>Submit reimbursement claims with bills</li>'
-              '<li>Refer candidates for open positions</li>'
-              '<li>Ask the policy assistant, or reach HR directly</li></ul></div>')
-    with right, card("login"):
-        heading("Sign in", f"Use your {COMPANY_DOMAIN} Google account.")
-        if st.button("Sign in with Google", type="primary", icon=":material/login:", width="stretch"):
+    now = hr.now_ist()
+    greeting = "Good morning" if now.hour < 12 else "Good afternoon" if now.hour < 17 else "Good evening"
+    st.html(LOGIN_CSS.replace("FONT", login_art("spectral.woff2")).replace("RING", login_art("ring.png")))
+    left, right = st.columns([1.08, 1], gap="large", vertical_alignment="center")
+    labels = "".join(f'<span style="left:{x / 6.4:.1f}%;top:{(y - 27 if side == "above" else y + 29) / 2.2:.1f}%">{label}</span>'
+                     for x, y, label, side in SERVICES)
+    network = network_svg("0 0 820 220", SERVICE_LINES, [s[:2] for s in SERVICES], "#7f8ab8", "#ffffff", 1.8, 7.5, .5)
+    left.html(f'<div class="lg-date">{now:%A}, {now.day} {now:%B}</div><div class="lg-hi" role="heading" aria-level="1">{greeting}, team.</div>'
+              '<div class="lg-say">Welcome to the Germane Media HR Portal. Start your day, plan time off, claim expenses and find '
+              'company policies in one place.</div>'
+              f'<div class="lg-map"><img src="{network}" alt="">{labels}</div>')
+    with right, st.container(key="login_disc"):
+        mark = network_svg("545 434 400 385", NETWORK_LINES, NETWORK_DOTS, "#262626", "#0f6cbd", 9, 20, .7)
+        st.html(f'<div class="lg-mark"><img class="net" src="{mark}" alt="">'
+                f'<img class="word" src="{login_art("wordmark.png")}" alt="Germane Media, Psychology of Advertising"></div>')
+        if st.button("Sign in with Google", type="primary", icon=":material/login:"):
             st.login()
+    right.html(f'<div class="lg-note">Use your {COMPANY_DOMAIN} Google account</div>')
 
 
 if not st.user.is_logged_in:
-    st.html('<style>[data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"] { display:none; }</style>')
     login_page()
     st.stop()
 
