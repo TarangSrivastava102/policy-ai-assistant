@@ -83,7 +83,7 @@ st.html("""
 :root { --ink:#1f2437; --soft:#666d84; --line:#e1e4ed; --navy:#262a40; --blue:#0f6cbd;
         --good:#13804a; --bad:#c4314b; --warn:#a86200; --info:#6a4bc4; --hol:#1c7ea8; }
 .stApp { background:#eef0f5; }
-#MainMenu, footer, [data-testid="stAppDeployButton"], [data-testid="stStatusWidget"] { display:none !important; }
+#MainMenu, footer, [data-testid="stAppDeployButton"], [data-testid="stStatusWidget"], [data-testid="stToolbarActions"] { display:none !important; }
 [data-testid="stHeader"], [data-testid="stToolbar"] { background:transparent; pointer-events:none; }
 [data-testid="stHeader"] button { pointer-events:auto; }
 [data-testid="stMainBlockContainer"] { max-width:1280px; padding:2.2rem 2rem 4rem; }
@@ -457,7 +457,8 @@ def work_timer(row, now):
     worked = max(0, int((hr.span_minutes(row, now) - hr.break_minutes(row, now)) * 60)) if row.get("Check In") else 0
     running = bool(row.get("Check In")) and not row.get("Check Out") and not (row.get("Break Start") and not row.get("Break End"))
     st.iframe(f"""
-      <div id="t" style="display:flex;justify-content:center;gap:7px;align-items:center;font:600 21px system-ui,sans-serif;color:#1f2437"></div>
+      <style>html, body {{ margin:0; overflow:hidden; }}</style>
+      <div id="t" style="height:50px;display:flex;justify-content:center;gap:7px;align-items:center;font:600 21px system-ui,sans-serif;color:#1f2437"></div>
       <script>
         const base={worked}, run={str(running).lower()}, t0=Date.now(), el=document.getElementById("t");
         const box=v=>'<span style="background:#eef0f5;border-radius:7px;padding:7px 9px;min-width:27px;text-align:center">'+String(v).padStart(2,"0")+'</span>';
@@ -1632,6 +1633,20 @@ def fix_attendance(email):
                ("Check-out", hr.fmt_time(end))], "Attendance", f"Hi {emp.name}, HR has corrected your attendance.", reply_to=ME.email)
         flash("Attendance saved.")
         st.rerun()
+    if row:
+        st.divider()
+        st.caption(f"Recorded for {hr.fmt_date(day)}: {hr.fmt_time(hr.parse_time(row.get('Check In')))} to "
+                   f"{hr.fmt_time(hr.parse_time(row.get('Check Out')))}. Deleting it lets {emp.name} check in again if it is today.")
+        if st.button("Delete this entry", icon=":material/delete:", width="stretch"):
+            get_store().delete(hr.DAILY, {"Employee Email": email, "Date": day.isoformat()})
+            refresh()
+            log_activity("Attendance entry deleted by HR", email, emp.name,
+                         f"{hr.fmt_date(day)}: {row.get('Check In') or '—'} to {row.get('Check Out') or '—'}")
+            if email != ME.email:
+                notify([email], f"Your attendance entry was deleted: {hr.fmt_date(day)}", [("Date", hr.fmt_date(day, True))], "Attendance",
+                       f"Hi {emp.name}, HR has deleted your attendance entry for this day.", reply_to=ME.email)
+            flash("Attendance entry deleted.")
+            st.rerun()
 
 
 def activity_table(rows, person_column=True):
